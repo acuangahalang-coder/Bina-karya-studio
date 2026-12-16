@@ -1,0 +1,6 @@
+{
+  "name": "NutriSync",
+  "description": "Smart Nutrition & Food Logging App inspired by MyFitnessPal with macro visualization and AI meal analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,3931 @@
+# Modul Intermittent Fasting (IF) + Keto untuk App Kira Kalori
+
+**Andaian stack:** saya guna **Flutter (Dart)** kerana ia paling lazim untuk app kalori mudah alih dan boleh terus dapat Android + iOS. Semua logik teras (`fasting_engine`, `notification_planner`, `keto_recipe_pack`) adalah *pure logic* — senang diport ke React Native/Kotlin/Swift kalau stack anda berbeza. Beritahu saya stack sebenar, saya tukarkan.
+
+**Prinsip reka bentuk "paling berkesan"** (bukan sekadar timer):
+
+| Prinsip | Implementasi dalam kod |
+|---|---|
+| Konsisten > ekstrem | Ramp automatik 12:12 → 14:10 → 16:8 (`FastingCoach`) |
+| Tingkap makan awal (eTRE) | Cadangan jendela 10:00–18:00, amaran makan lewat malam |
+| Protein-first break fast | `breakFastSuggestions()` ikut tempoh puasa |
+| Elektrolit + hidrasi | Penjejak air + resipi elektrolit 0 kcal + peringatan |
+| IF + deficit kalori + keto | `computeKetoTargets()` + cadangan resepi ikut **baki** kalori & net carb harian |
+| Adherence | Streak, kadar siap, auto-coach turunkan/naikkan protokol |
+| Keselamatan | Skrin saringan kontraindikasi, gate OMAD/24j+, quiet hours |
+
+---
+
+## 0. Struktur fail
+
+```
+lib/
+├─ main.dart
+├─ features/
+│  ├─ fasting/
+│  │  ├─ models/
+│  │  │  ├─ fasting_protocol.dart
+│  │  │  ├─ fasting_phase.dart
+│  │  │  ├─ fasting_session.dart
+│  │  │  ├─ fasting_settings.dart
+│  │  │  └─ fasting_stats.dart
+│  │  ├─ logic/
+│  │  │  ├─ fasting_engine.dart
+│  │  │  ├─ fasting_coach.dart
+│  │  │  ├─ keto_targets.dart
+│  │  │  └─ weekly_52.dart
+│  │  ├─ data/fasting_repository.dart
+│  │  ├─ services/
+│  │  │  ├─ notification_planner.dart
+│  │  │  └─ notification_service.dart
+│  │  ├─ fasting_controller.dart
+│  │  └─ ui/
+│  │     ├─ fasting_dashboard_page.dart
+│  │     └─ widgets/
+│  │        ├─ fasting_ring.dart
+│  │        ├─ day_window_bar.dart
+│  │        ├─ protocol_picker_sheet.dart
+│  │        ├─ fasting_settings_sheet.dart
+│  │        └─ keto_recipe_strip.dart
+│  └─ recipes/
+│     ├─ models/recipe.dart
+│     ├─ data/keto_recipe_pack.dart
+│     ├─ logic/keto_recipe_query.dart
+│     └─ ui/keto_recipes_page.dart
+test/fasting_engine_test.dart
+```
+
+---
+
+## 1. Setup
+
+### `pubspec.yaml`
+
+```yaml
+dependencies:
+  flutter:
+    sdk: flutter
+  provider: ^6.1.2
+  shared_preferences: ^2.3.2
+  flutter_local_notifications: ^18.0.1   # jika naik ke v19+, buang param uiLocalNotificationDateInterpretation
+  timezone: ^0.9.4
+  flutter_timezone: ^3.0.1
+  intl: ^0.19.0
+  uuid: ^4.5.1
+```
+
+```bash
+flutter pub add provider shared_preferences flutter_local_notifications timezone flutter_timezone intl uuid
+```
+
+### Android — `android/app/src/main/AndroidManifest.xml`
+
+```xml
+<manifest ...>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+  <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+  <uses-permission android:name="android.permission.VIBRATE"/>
+  <uses-permission android:name="android.permission.WAKE_LOCK"/>
+
+  <application ...>
+    <!-- wajib: supaya notifikasi kekal selepas reboot -->
+    <receiver android:exported="false"
+        android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"/>
+    <receiver android:exported="false"
+        android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED"/>
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+        <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+        <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>
+```
+
+### Android — `android/app/build.gradle`
+
+```gradle
+android {
+  compileOptions {
+    coreLibraryDesugaringEnabled true
+    sourceCompatibility JavaVersion.VERSION_11
+    targetCompatibility JavaVersion.VERSION_11
+  }
+  kotlinOptions { jvmTarget = '11' }
+  defaultConfig { multiDexEnabled true }
+}
+dependencies {
+  coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
+}
+```
+
+### iOS — `AppDelegate.swift`
+
+```swift
+import UIKit
+import Flutter
+import UserNotifications
+
+@main
+@objc class AppDelegate: FlutterAppDelegate {
+  override func application(_ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    if #available(iOS 10.0, *) {
+      UNUserNotificationCenter.current().delegate = self as? UNUserNotificationCenterDelegate
+    }
+    GeneratedPluginRegistrant.register(with: self)
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+}
+```
+
+> Aktifkan capability **Time Sensitive Notifications** + **Background Modes → Remote notifications** jika mahu amaran “tutup tingkap makan” menembusi Focus mode.
+
+---
+
+## 2. Models
+
+### `lib/features/fasting/models/fasting_protocol.dart`
+
+```dart
+import 'package:flutter/foundation.dart';
+
+enum FastingType { daily, extended }
+
+/// Protokol IF. Semua tempoh disimpan dalam MINIT supaya boleh sokong 16:30 dsb.
+@immutable
+class FastingProtocol {
+  const FastingProtocol({
+    required this.id,
+    required this.name,
+    required this.tagline,
+    required this.fastMinutes,
+    this.type = FastingType.daily,
+    this.level = 1,
+    this.needsConsent = false,
+    this.defaultStartMinute = 20 * 60, // 20:00 → tingkap makan 12:00–20:00
+  });
+
+  final String id;
+  final String name;
+  final String tagline;
+  final int fastMinutes;
+  final FastingType type;
+  final int level; // 1 pemula … 4 lanjutan
+  final bool needsConsent;
+  final int defaultStartMinute;
+
+  static const int dayMinutes = 1440;
+
+  int get eatMinutes => (dayMinutes - fastMinutes).clamp(0, dayMinutes).toInt();
+  double get fastHours => fastMinutes / 60.0;
+  double get eatHours => eatMinutes / 60.0;
+  String get ratio => '${_n(fastHours)}:${_n(eatHours)}';
+  bool get isAdvanced => fastMinutes >= 20 * 60;
+
+  static String _n(double v) =>
+      v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+
+  static const pemula = FastingProtocol(
+    id: 'if_12_12', name: '12:12 · Permulaan', level: 1,
+    tagline: 'Paling mudah dikekalkan. Mulakan di sini 1–2 minggu.',
+    fastMinutes: 12 * 60, defaultStartMinute: 20 * 60);
+
+  static const ringkas14 = FastingProtocol(
+    id: 'if_14_10', name: '14:10 · Ringan', level: 1,
+    tagline: 'Langkah kedua. Sesuai untuk wanita & pemula berumur.',
+    fastMinutes: 14 * 60, defaultStartMinute: 19 * 60);
+
+  static const popular16 = FastingProtocol(
+    id: 'if_16_8', name: '16:8 · Klasik', level: 2,
+    tagline: 'Paling popular & seimbang. Tingkap makan 12:00–20:00.',
+    fastMinutes: 16 * 60, defaultStartMinute: 20 * 60);
+
+  static const awal16 = FastingProtocol(
+    id: 'if_16_8_early', name: '16:8 · Tingkap Awal', level: 2,
+    tagline: 'Makan 08:00–16:00. Lebih baik untuk gula darah & tidur.',
+    fastMinutes: 16 * 60, defaultStartMinute: 16 * 60);
+
+  static const fokus18 = FastingProtocol(
+    id: 'if_18_6', name: '18:6 · Fokus', level: 3,
+    tagline: 'Dua hidangan utama. Ketosis ringan lebih lama.',
+    fastMinutes: 18 * 60, defaultStartMinute: 18 * 60);
+
+  static const warrior20 = FastingProtocol(
+    id: 'if_20_4', name: '20:4 · Warrior', level: 4, needsConsent: true,
+    tagline: 'Tingkap 4 jam. Perlukan perancangan protein yang rapat.',
+    fastMinutes: 20 * 60, defaultStartMinute: 18 * 60);
+
+  static const omad = FastingProtocol(
+    id: 'omad_23_1', name: 'OMAD 23:1', level: 4, needsConsent: true,
+    tagline: 'Satu hidangan sehari. Tidak sesuai untuk pemula.',
+    fastMinutes: 23 * 60, defaultStartMinute: 18 * 60);
+
+  static const puasa24 = FastingProtocol(
+    id: 'ext_24', name: '24 jam', level: 4, needsConsent: true,
+    type: FastingType.extended,
+    tagline: 'Puasa penuh 1 hari. Maksimum 1–2 kali seminggu.',
+    fastMinutes: 24 * 60);
+
+  static const puasa36 = FastingProtocol(
+    id: 'ext_36', name: '36 jam', level: 4, needsConsent: true,
+    type: FastingType.extended,
+    tagline: 'Lanjutan. Elektorlit wajib. Elakkan jika ada ubat berkala.',
+    fastMinutes: 36 * 60);
+
+  static const List<FastingProtocol> presets = [
+    pemula, ringkas14, popular16, awal16, fokus18, warrior20, omad, puasa24, puasa36,
+  ];
+
+  static FastingProtocol custom(int minutes) {
+    final m = minutes.clamp(6 * 60, 36 * 60).toInt();
+    return FastingProtocol(
+      id: 'custom', name: 'Tersuai ${_n(m / 60)} jam',
+      tagline: 'Anda tentukan sendiri tempoh puasa.',
+      fastMinutes: m, level: 3, needsConsent: m >= 20 * 60,
+      type: m > 24 * 60 ? FastingType.extended : FastingType.daily,
+    );
+  }
+
+  static FastingProtocol resolve(String id, {int customMinutes = 16 * 60}) {
+    if (id == 'custom') return custom(customMinutes);
+    return presets.firstWhere((p) => p.id == id, orElse: () => popular16);
+  }
+}
+```
+
+### `lib/features/fasting/models/fasting_phase.dart`
+
+```dart
+import 'package:flutter/material.dart';
+
+/// Fasa metabolik MENGIKUT ANGGARAN jam berpuasa.
+/// Nota jujur: angka ini anggaran umum (berbeza ikut individu, hidangan terakhir,
+/// aktiviti). Bukti autofagi pada manusia masih terhad — jangan jual sebagai fakta klinikal.
+@immutable
+class FastingPhase {
+  const FastingPhase(this.fromHour, this.toHour, this.title, this.detail, this.emoji, this.color);
+
+  final double fromHour, toHour;
+  final String title, detail, emoji;
+  final Color color;
+
+  static const List<FastingPhase> all = [
+    FastingPhase(0, 4, 'Selepas makan',
+        'Insulin masih tinggi, badan guna glukosa daripada hidangan terakhir.',
+        '🍽️', Color(0xFF90A4AE)),
+    FastingPhase(4, 8, 'Gula darah stabil',
+        'Insulin menurun. Rasa lapar pertama biasanya muncul di sini — ia gelombang, bukan darurat.',
+        '📉', Color(0xFF4DB6AC)),
+    FastingPhase(8, 12, 'Glikogen menyusut',
+        'Simpanan gula hati mula habis. Badan bertukar kepada lemak sebagai bahan api.',
+        '🔋', Color(0xFFFFB74D)),
+    FastingPhase(12, 16, 'Pembakaran lemak meningkat',
+        'Pengoksidaan lemak & penghasilan keton mula naik. Air + elektrolit membantu fokus.',
+        '🔥', Color(0xFFFF8A65)),
+    FastingPhase(16, 24, 'Ketosis ringan',
+        'Keton menjadi sumber tenaga utama sebahagian tisu. Rasa lapar biasanya berkurangan.',
+        '⚡', Color(0xFF7E57C2)),
+    FastingPhase(24, 48, 'Puasa lanjutan',
+        'Ketosis lebih dalam & penanda autofagi meningkat (bukti manusia terhad). Perlu elektrolit.',
+        '🧬', Color(0xFF5C6BC0)),
+    FastingPhase(48, double.infinity, 'Zon pemantauan',
+        'Melebihi 48 jam: hentikan dan dapatkan nasihat profesional jika pening, berdebar atau lemah.',
+        '⚠️', Color(0xFFE57373)),
+  ];
+
+  static FastingPhase at(double hours) =>
+      all.firstWhere((p) => hours < p.toHour, orElse: () => all.last);
+
+  static int indexAt(double hours) => all.indexOf(at(hours));
+}
+```
+
+### `lib/features/fasting/models/fasting_session.dart`
+
+```dart
+import 'package:flutter/foundation.dart';
+
+@immutable
+class FastingSession {
+  const FastingSession({
+    required this.id,
+    required this.protocolId,
+    required this.protocolName,
+    required this.startAt,
+    required this.plannedEndAt,
+    required this.targetMinutes,
+    required this.eatMinutes,
+    this.endedAt,
+    this.autoClosed = false,
+    this.note,
+    this.rating,
+  });
+
+  final String id;
+  final String protocolId;
+  final String protocolName;
+  final DateTime startAt;      // UTC
+  final DateTime plannedEndAt; // UTC
+  final DateTime? endedAt;     // UTC
+  final int targetMinutes;
+  final int eatMinutes;        // disimpan supaya tukar protokol tak rosakkan sesi lama
+  final bool autoClosed;
+  final String? note;
+  final int? rating; // 1–5 (mudah/sukar)
+
+  bool get isActive => endedAt == null;
+  DateTime get effectiveEnd => endedAt ?? plannedEndAt;
+
+  int elapsedMinutes(DateTime now) {
+    final end = endedAt ?? now;
+    final m = end.difference(startAt).inMinutes;
+    return m < 0 ? 0 : m;
+  }
+
+  double progress(DateTime now) {
+    if (targetMinutes <= 0) return 0;
+    return (elapsedMinutes(now) / targetMinutes).clamp(0.0, 1.0).toDouble();
+  }
+
+  /// Siap = cukup tempoh sasaran (toleransi 1 minit untuk drift jam).
+  bool get completed =>
+      endedAt != null && endedAt!.isAfter(plannedEndAt.subtract(const Duration(minutes: 1)));
+
+  Duration remaining(DateTime now) {
+    final d = plannedEndAt.difference(now);
+    return d.isNegative ? Duration.zero : d;
+  }
+
+  factory FastingSession.start({
+    required String id,
+    required String protocolId,
+    required String protocolName,
+    required DateTime startAt,
+    required int targetMinutes,
+    required int eatMinutes,
+  }) {
+    final s = startAt.toUtc();
+    return FastingSession(
+      id: id, protocolId: protocolId, protocolName: protocolName,
+      startAt: s,
+      plannedEndAt: s.add(Duration(minutes: targetMinutes)),
+      targetMinutes: targetMinutes, eatMinutes: eatMinutes,
+    );
+  }
+
+  FastingSession copyWith({
+    DateTime? startAt, DateTime? plannedEndAt, DateTime? endedAt,
+    int? targetMinutes, int? eatMinutes, bool? autoClosed, String? note, int? rating,
+  }) =>
+      FastingSession(
+        id: id, protocolId: protocolId, protocolName: protocolName,
+        startAt: startAt ?? this.startAt,
+        plannedEndAt: plannedEndAt ?? this.plannedEndAt,
+        endedAt: endedAt ?? this.endedAt,
+        targetMinutes: targetMinutes ?? this.targetMinutes,
+        eatMinutes: eatMinutes ?? this.eatMinutes,
+        autoClosed: autoClosed ?? this.autoClosed,
+        note: note ?? this.note,
+        rating: rating ?? this.rating,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id, 'protocolId': protocolId, 'protocolName': protocolName,
+        'startAt': startAt.toIso8601String(),
+        'plannedEndAt': plannedEndAt.toIso8601String(),
+        'endedAt': endedAt?.toIso8601String(),
+        'targetMinutes': targetMinutes, 'eatMinutes': eatMinutes,
+        'autoClosed': autoClosed, 'note': note, 'rating': rating,
+      };
+
+  factory FastingSession.fromJson(Map<String, dynamic> j) => FastingSession(
+        id: j['id'] as String,
+        protocolId: j['protocolId'] as String,
+        protocolName: (j['protocolName'] ?? 'IF') as String,
+        startAt: DateTime.parse(j['startAt'] as String).toUtc(),
+        plannedEndAt: DateTime.parse(j['plannedEndAt'] as String).toUtc(),
+        endedAt: j['endedAt'] == null ? null : DateTime.parse(j['endedAt'] as String).toUtc(),
+        targetMinutes: (j['targetMinutes'] as num).toInt(),
+        eatMinutes: (j['eatMinutes'] as num?)?.toInt() ?? 480,
+        autoClosed: j['autoClosed'] as bool? ?? false,
+        note: j['note'] as String?,
+        rating: (j['rating'] as num?)?.toInt(),
+      );
+}
+```
+
+### `lib/features/fasting/models/fasting_settings.dart`
+
+```dart
+import 'package:flutter/foundation.dart';
+
+@immutable
+class FastingSettings {
+  const FastingSettings({
+    this.protocolId = 'if_12_12',
+    this.customFastMinutes = 16 * 60,
+    this.dailyStartMinute = 20 * 60,
+    this.notifyDailyStart = true,
+    this.notifyPreEnd = true,
+    this.notifyEnd = true,
+    this.notifyWindowClosing = true,
+    this.notifyWindowClosed = true,
+    this.notifyMilestones = true,
+    this.notifyHydration = true,
+    this.notifyWeekly = true,
+    this.preEndMinutes = 30,
+    this.hydrationEveryHours = 3,
+    this.quietStartMinute = 22 * 60,
+    this.quietEndMinute = 7 * 60,
+    this.allowCriticalInQuiet = true,
+    this.useExactAlarms = true,
+    this.ketoMode = true,
+    this.netCarbLimitG = 25,
+    this.waterTargetCups = 8,
+    this.safetyAcknowledged = false,
+    this.riskFlags = const <String>[],
+  });
+
+  final String protocolId;
+  final int customFastMinutes;
+  final int dailyStartMinute;
+
+  final bool notifyDailyStart, notifyPreEnd, notifyEnd, notifyWindowClosing,
+      notifyWindowClosed, notifyMilestones, notifyHydration, notifyWeekly;
+
+  final int preEndMinutes, hydrationEveryHours;
+  final int quietStartMinute, quietEndMinute;
+  final bool allowCriticalInQuiet, useExactAlarms;
+
+  final bool ketoMode;
+  final double netCarbLimitG;
+  final int waterTargetCups;
+
+  final bool safetyAcknowledged;
+  final List<String> riskFlags;
+
+  bool get hasRisk => riskFlags.isNotEmpty;
+  bool get allowAdvanced => safetyAcknowledged && !hasRisk;
+
+  bool inQuiet(int minuteOfDay) {
+    if (quietStartMinute == quietEndMinute) return false;
+    return quietStartMinute < quietEndMinute
+        ? minuteOfDay >= quietStartMinute && minuteOfDay < quietEndMinute
+        : minuteOfDay >= quietStartMinute || minuteOfDay < quietEndMinute;
+  }
+
+  FastingSettings copyWith({
+    String? protocolId, int? customFastMinutes, int? dailyStartMinute,
+    bool? notifyDailyStart, bool? notifyPreEnd, bool? notifyEnd,
+    bool? notifyWindowClosing, bool? notifyWindowClosed, bool? notifyMilestones,
+    bool? notifyHydration, bool? notifyWeekly,
+    int? preEndMinutes, int? hydrationEveryHours,
+    int? quietStartMinute, int? quietEndMinute,
+    bool? allowCriticalInQuiet, bool? useExactAlarms,
+    bool? ketoMode, double? netCarbLimitG, int? waterTargetCups,
+    bool? safetyAcknowledged, List<String>? riskFlags,
+  }) =>
+      FastingSettings(
+        protocolId: protocolId ?? this.protocolId,
+        customFastMinutes: customFastMinutes ?? this.customFastMinutes,
+        dailyStartMinute: dailyStartMinute ?? this.dailyStartMinute,
+        notifyDailyStart: notifyDailyStart ?? this.notifyDailyStart,
+        notifyPreEnd: notifyPreEnd ?? this.notifyPreEnd,
+        notifyEnd: notifyEnd ?? this.notifyEnd,
+        notifyWindowClosing: notifyWindowClosing ?? this.notifyWindowClosing,
+        notifyWindowClosed: notifyWindowClosed ?? this.notifyWindowClosed,
+        notifyMilestones: notifyMilestones ?? this.notifyMilestones,
+        notifyHydration: notifyHydration ?? this.notifyHydration,
+        notifyWeekly: notifyWeekly ?? this.notifyWeekly,
+        preEndMinutes: preEndMinutes ?? this.preEndMinutes,
+        hydrationEveryHours: hydrationEveryHours ?? this.hydrationEveryHours,
+        quietStartMinute: quietStartMinute ?? this.quietStartMinute,
+        quietEndMinute: quietEndMinute ?? this.quietEndMinute,
+        allowCriticalInQuiet: allowCriticalInQuiet ?? this.allowCriticalInQuiet,
+        useExactAlarms: useExactAlarms ?? this.useExactAlarms,
+        ketoMode: ketoMode ?? this.ketoMode,
+        netCarbLimitG: netCarbLimitG ?? this.netCarbLimitG,
+        waterTargetCups: waterTargetCups ?? this.waterTargetCups,
+        safetyAcknowledged: safetyAcknowledged ?? this.safetyAcknowledged,
+        riskFlags: riskFlags ?? this.riskFlags,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'protocolId': protocolId, 'customFastMinutes': customFastMinutes,
+        'dailyStartMinute': dailyStartMinute,
+        'notifyDailyStart': notifyDailyStart, 'notifyPreEnd': notifyPreEnd,
+        'notifyEnd': notifyEnd, 'notifyWindowClosing': notifyWindowClosing,
+        'notifyWindowClosed': notifyWindowClosed, 'notifyMilestones': notifyMilestones,
+        'notifyHydration': notifyHydration, 'notifyWeekly': notifyWeekly,
+        'preEndMinutes': preEndMinutes, 'hydrationEveryHours': hydrationEveryHours,
+        'quietStartMinute': quietStartMinute, 'quietEndMinute': quietEndMinute,
+        'allowCriticalInQuiet': allowCriticalInQuiet, 'useExactAlarms': useExactAlarms,
+        'ketoMode': ketoMode, 'netCarbLimitG': netCarbLimitG,
+        'waterTargetCups': waterTargetCups,
+        'safetyAcknowledged': safetyAcknowledged, 'riskFlags': riskFlags,
+      };
+
+  factory FastingSettings.fromJson(Map<String, dynamic> j) {
+    const d = FastingSettings();
+    return FastingSettings(
+      protocolId: j['protocolId'] as String? ?? d.protocolId,
+      customFastMinutes: (j['customFastMinutes'] as num?)?.toInt() ?? d.customFastMinutes,
+      dailyStartMinute: (j['dailyStartMinute'] as num?)?.toInt() ?? d.dailyStartMinute,
+      notifyDailyStart: j['notifyDailyStart'] as bool? ?? d.notifyDailyStart,
+      notifyPreEnd: j['notifyPreEnd'] as bool? ?? d.notifyPreEnd,
+      notifyEnd: j['notifyEnd'] as bool? ?? d.notifyEnd,
+      notifyWindowClosing: j['notifyWindowClosing'] as bool? ?? d.notifyWindowClosing,
+      notifyWindowClosed: j['notifyWindowClosed'] as bool? ?? d.notifyWindowClosed,
+      notifyMilestones: j['notifyMilestones'] as bool? ?? d.notifyMilestones,
+      notifyHydration: j['notifyHydration'] as bool? ?? d.notifyHydration,
+      notifyWeekly: j['notifyWeekly'] as bool? ?? d.notifyWeekly,
+      preEndMinutes: (j['preEndMinutes'] as num?)?.toInt() ?? d.preEndMinutes,
+      hydrationEveryHours: (j['hydrationEveryHours'] as num?)?.toInt() ?? d.hydrationEveryHours,
+      quietStartMinute: (j['quietStartMinute'] as num?)?.toInt() ?? d.quietStartMinute,
+      quietEndMinute: (j['quietEndMinute'] as num?)?.toInt() ?? d.quietEndMinute,
+      allowCriticalInQuiet: j['allowCriticalInQuiet'] as bool? ?? d.allowCriticalInQuiet,
+      useExactAlarms: j['useExactAlarms'] as bool? ?? d.useExactAlarms,
+      ketoMode: j['ketoMode'] as bool? ?? d.ketoMode,
+      netCarbLimitG: (j['netCarbLimitG'] as num?)?.toDouble() ?? d.netCarbLimitG,
+      waterTargetCups: (j['waterTargetCups'] as num?)?.toInt() ?? d.waterTargetCups,
+      safetyAcknowledged: j['safetyAcknowledged'] as bool? ?? false,
+      riskFlags: (j['riskFlags'] as List?)?.cast<String>() ?? const [],
+    );
+  }
+}
+```
+
+### `lib/features/fasting/models/fasting_stats.dart`
+
+```dart
+import 'fasting_session.dart';
+
+String dayKey(DateTime d) =>
+    '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+class FastingStats {
+  FastingStats({
+    required this.currentStreak,
+    required this.bestStreak,
+    required this.totalSessions,
+    required this.completedSessions,
+    required this.totalMinutes,
+    required this.avgMinutes,
+    required this.last7Days,
+    required this.completionRate,
+  });
+
+  final int currentStreak, bestStreak, totalSessions, completedSessions, totalMinutes, avgMinutes;
+  final double completionRate;
+  final List<DayMinutes> last7Days;
+
+  static const List<String> _malayDays = ['Isn', 'Sel', 'Rab', 'Kha', 'Jum', 'Sab', 'Ahd'];
+
+  factory FastingStats.from(List<FastingSession> history, {required DateTime now}) {
+    final done = history.where((s) => s.completed).toList();
+
+    // Kumpul minit ikut hari tempatan (ikut tarikh TAMAT puasa)
+    final Map<String, int> byDay = {};
+    for (final s in done) {
+      final k = dayKey(s.effectiveEnd.toLocal());
+      byDay[k] = (byDay[k] ?? 0) + s.elapsedMinutes(s.effectiveEnd);
+    }
+
+    final today = DateTime(now.year, now.month, now.day);
+    int cur = 0;
+    var cursor = today;
+    if (!byDay.containsKey(dayKey(cursor))) {
+      cursor = cursor.subtract(const Duration(days: 1)); // streak masih hidup jika belum puasa hari ini
+    }
+    while (byDay.containsKey(dayKey(cursor))) {
+      cur++;
+      cursor = cursor.subtract(const Duration(days: 1));
+    }
+
+    final keys = byDay.keys.toList()..sort();
+    int best = 0, run = 0;
+    DateTime? prev;
+    for (final k in keys) {
+      final parts = k.split('-').map(int.parse).toList();
+      final d = DateTime(parts[0], parts[1], parts[2]);
+      run = (prev != null && d.difference(prev).inDays == 1) ? run + 1 : 1;
+      if (run > best) best = run;
+      prev = d;
+    }
+
+    final total = done.fold<int>(0, (a, s) => a + s.elapsedMinutes(s.effectiveEnd));
+    final last7 = List.generate(7, (i) {
+      final d = today.subtract(Duration(days: 6 - i));
+      return DayMinutes(
+        date: d,
+        label: _malayDays[d.weekday - 1],
+        minutes: byDay[dayKey(d)] ?? 0,
+      );
+    });
+
+    return FastingStats(
+      currentStreak: cur,
+      bestStreak: best,
+      totalSessions: history.length,
+      completedSessions: done.length,
+      totalMinutes: total,
+      avgMinutes: done.isEmpty ? 0 : (total / done.length).round(),
+      completionRate: history.isEmpty ? 0 : done.length / history.length,
+      last7Days: last7,
+    );
+  }
+
+  double get totalHours => totalMinutes / 60.0;
+}
+
+class DayMinutes {
+  const DayMinutes({required this.date, required this.label, required this.minutes});
+  final DateTime date;
+  final String label;
+  final int minutes;
+}
+```
+
+---
+
+## 3. Logik waktu berpuasa (teras — boleh diuji)
+
+### `lib/features/fasting/logic/fasting_engine.dart`
+
+```dart
+import '../models/fasting_phase.dart';
+import '../models/fasting_protocol.dart';
+import '../models/fasting_session.dart';
+
+enum FastingStatus { idle, fasting, eating }
+
+class FastingSnapshot {
+  const FastingSnapshot({
+    required this.status,
+    required this.now,
+    this.session,
+    this.eatingStart,
+    this.eatingEnd,
+    this.elapsed = Duration.zero,
+    this.remaining = Duration.zero,
+    this.progress = 0,
+    this.hoursFasted = 0,
+    this.phase = FastingPhase.all.first,
+    this.overtime = Duration.zero,
+  });
+
+  final FastingStatus status;
+  final DateTime now;
+  final FastingSession? session;
+  final DateTime? eatingStart, eatingEnd;
+  final Duration elapsed, remaining, overtime;
+  final double progress, hoursFasted;
+  final FastingPhase phase;
+
+  bool get isFasting => status == FastingStatus.fasting;
+  bool get isEating => status == FastingStatus.eating;
+
+  Duration get eatingRemaining {
+    if (eatingEnd == null) return Duration.zero;
+    final d = eatingEnd!.difference(now);
+    return d.isNegative ? Duration.zero : d;
+  }
+
+  double get eatingProgress {
+    if (eatingStart == null || eatingEnd == null) return 0;
+    final total = eatingEnd!.difference(eatingStart!).inSeconds;
+    if (total <= 0) return 0;
+    return (now.difference(eatingStart!).inSeconds / total).clamp(0.0, 1.0).toDouble();
+  }
+}
+
+/// Enjin TULEN: tiada I/O, `now` disuntik → mudah diunit-test & DST-safe
+/// kerana semua kiraan dibuat pada DateTime UTC, paparan sahaja .toLocal().
+class FastingEngine {
+  const FastingEngine._();
+
+  static FastingSnapshot evaluate({
+    required FastingProtocol protocol,
+    required FastingSession? active,
+    required FastingSession? lastCompleted,
+    required DateTime now,
+  }) {
+    final n = now.toUtc();
+
+    // 1) Sedang berpuasa
+    if (active != null && active.isActive && n.isBefore(active.plannedEndAt)) {
+      final elapsed = n.difference(active.startAt);
+      final hours = elapsed.inMinutes / 60.0;
+      return FastingSnapshot(
+        status: FastingStatus.fasting,
+        now: now,
+        session: active,
+        elapsed: elapsed,
+        remaining: active.remaining(n),
+        progress: active.progress(n),
+        hoursFasted: hours,
+        phase: FastingPhase.at(hours),
+      );
+    }
+
+    // 2) Tingkap makan (selepas sesi tamat)
+    final ref = (active != null && active.isActive) ? active : lastCompleted;
+    if (ref != null) {
+      final start = (ref.endedAt ?? ref.plannedEndAt);
+      final end = start.add(Duration(minutes: ref.eatMinutes));
+      if (!n.isBefore(start) && n.isBefore(end)) {
+        return FastingSnapshot(
+          status: FastingStatus.eating,
+          now: now,
+          session: ref,
+          eatingStart: start,
+          eatingEnd: end,
+          elapsed: n.difference(start),
+          remaining: end.difference(n),
+          progress: 1,
+          hoursFasted: ref.targetMinutes / 60.0,
+          phase: FastingPhase.all.first,
+        );
+      }
+    }
+
+    // 3) Idle
+    return FastingSnapshot(status: FastingStatus.idle, now: now);
+  }
+
+  /// Auto-tutup sesi bila cukup masa (dipanggil oleh controller).
+  static bool shouldAutoClose(FastingSession? active, DateTime now) =>
+      active != null && active.isActive && !now.toUtc().isBefore(active.plannedEndAt);
+
+  /// Cadangan waktu mula seterusnya berdasarkan tabiat pengguna.
+  static DateTime nextPlannedStart({
+    required int dailyStartMinute,
+    required DateTime now,
+  }) {
+    final l = now.toLocal();
+    var t = DateTime(l.year, l.month, l.day, dailyStartMinute ~/ 60, dailyStartMinute % 60);
+    if (!t.isAfter(l)) t = t.add(const Duration(days: 1));
+    return t;
+  }
+
+  /// Guard keselamatan untuk tempoh yang diminta.
+  static String? validateTarget({
+    required int targetMinutes,
+    required bool allowAdvanced,
+    required int completedSessions,
+  }) {
+    if (targetMinutes < 6 * 60) return 'Minimum 6 jam untuk dikira sebagai IF.';
+    if (targetMinutes > 36 * 60) return 'Maksimum 36 jam. Lebih daripada itu perlu pemantauan klinikal.';
+    if (targetMinutes >= 20 * 60 && !allowAdvanced) {
+      return 'Protokol ≥20 jam memerlukan saringan keselamatan dilengkapkan.';
+    }
+    if (targetMinutes >= 18 * 60 && completedSessions < 7) {
+      return 'Selesaikan sekurang-kurangnya 7 puasa dahulu sebelum naik ke ${targetMinutes ~/ 60} jam.';
+    }
+    return null;
+  }
+}
+```
+
+### `lib/features/fasting/logic/fasting_coach.dart`
+
+```dart
+import '../models/fasting_protocol.dart';
+import '../models/fasting_stats.dart';
+
+enum CoachTone { celebrate, encourage, warn, info }
+
+class CoachAdvice {
+  const CoachAdvice({
+    required this.title,
+    required this.body,
+    this.tone = CoachTone.info,
+    this.suggestedProtocolId,
+    this.ctaLabel,
+  });
+  final String title, body;
+  final CoachTone tone;
+  final String? suggestedProtocolId, ctaLabel;
+}
+
+///Coach penyesuaian: kunci kejayaan IF ialah ADHERENCE, bukan tempoh ekstrem.
+class FastingCoach {
+  const FastingCoach._();
+
+  static CoachAdvice? advise({
+    required FastingStats stats,
+    required FastingProtocol current,
+    required bool allowAdvanced,
+    required int dailyStartMinute,
+  }) {
+    if (stats.totalSessions == 0) {
+      return const CoachAdvice(
+        title: 'Mula dengan 12:12 selama 7 hari',
+        body: 'Kekalkan waktu makan yang sama setiap hari. Konsisten mengalahkan tempoh puasa yang panjang.',
+        suggestedProtocolId: 'if_12_12', ctaLabel: 'Guna 12:12',
+      );
+    }
+
+    if (stats.completionRate < 0.6 && stats.totalSessions >= 4) {
+      final lower = _stepDown(current);
+      return CoachAdvice(
+        tone: CoachTone.encourage,
+        title: 'Turunkan satu tahap dulu',
+        body: 'Anda menyiapkan ${stats.completedSessions}/${stats.totalSessions} puasa. '
+            '${lower.ratio} yang siap setiap hari lebih berkesan daripada ${current.ratio} yang terbatal.',
+        suggestedProtocolId: lower.id, ctaLabel: 'Guna ${lower.ratio}',
+      );
+    }
+
+    if (dailyStartMinute >= 22 * 60 || dailyStartMinute < 3 * 60) {
+      return const CoachAdvice(
+        tone: CoachTone.warn,
+        title: 'Anjak tingkap makan lebih awal',
+        body: 'Makan lewat malam mengurangkan manfaat metabolik. Cuba tingkap 10:00–18:00 '
+            '(mula puasa 18:00) dan berhenti makan 3 jam sebelum tidur.',
+        suggestedProtocolId: 'if_16_8_early', ctaLabel: 'Cuba tingkap awal',
+      );
+    }
+
+    if (stats.currentStreak >= 7 && stats.completionRate >= 0.85) {
+      final up = _stepUp(current, allowAdvanced: allowAdvanced);
+      if (up != null) {
+        return CoachAdvice(
+          tone: CoachTone.celebrate,
+          title: '${stats.currentStreak} hari berturut! Sedia naik tahap?',
+          body: 'Kadar siap anda ${(stats.completionRate * 100).round()}%. '
+              'Naik perlahan ke ${up.ratio} — kekal protein ${_proteinHint(up)}.',
+          suggestedProtocolId: up.id, ctaLabel: 'Naik ke ${up.ratio}',
+        );
+      }
+      return CoachAdvice(
+        tone: CoachTone.celebrate,
+        title: 'Anda sudah konsisten 🔥',
+        body: 'Kekalkan ${current.ratio}. Fokus seterusnya: kualiti hidangan '
+            '(protein dahulu, sayur, lemak baik) dan tidur 7–8 jam.',
+      );
+    }
+
+    return CoachAdvice(
+      title: 'Streak ${stats.currentStreak} hari · purata ${(stats.avgMinutes / 60).toStringAsFixed(1)} jam',
+      body: 'Teruskan. Waktu buka puasa yang tetap mengurangkan rasa lapar hari ke-4 dan seterusnya.',
+    );
+  }
+
+  static String _proteinHint(FastingProtocol p) =>
+      p.eatHours <= 4 ? '2 hidangan padat protein' : '30–40 g setiap hidangan';
+
+  static FastingProtocol _stepDown(FastingProtocol c) {
+    const order = ['if_12_12', 'if_14_10', 'if_16_8', 'if_18_6', 'if_20_4', 'omad_23_1'];
+    final i = order.indexOf(c.id);
+    if (i <= 0) return FastingProtocol.pemula;
+    return FastingProtocol.resolve(order[i - 1]);
+  }
+
+  static FastingProtocol? _stepUp(FastingProtocol c, {required bool allowAdvanced}) {
+    final order = ['if_12_12', 'if_14_10', 'if_16_8', 'if_18_6', 'if_20_4', 'omad_23_1'];
+    final i = order.indexOf(c.id);
+    if (i < 0 || i >= order.length - 1) return null;
+    final next = FastingProtocol.resolve(order[i + 1]);
+    if (next.needsConsent && !allowAdvanced) return null;
+    return next;
+  }
+}
+```
+
+### `lib/features/fasting/logic/keto_targets.dart`
+
+```dart
+import 'dart:math' as math;
+
+class KetoTargets {
+  const KetoTargets({
+    required this.calories,
+    required this.proteinG,
+    required this.fatG,
+    required this.netCarbsG,
+    this.warning,
+  });
+  final int calories;
+  final double proteinG, fatG, netCarbsG;
+  final String? warning;
+
+  double get proteinKcal => proteinG * 4;
+  double get fatKcal => fatG * 9;
+  double get carbKcal => netCarbsG * 4;
+}
+
+/// Agihan makro keto: karbo bersih dihadkan, protein TETAP tinggi (bukan "high fat unlimited"),
+/// lemak = baki kalori. Deficit kalori masih menentukan penurunan berat.
+KetoTargets computeKetoTargets({
+  required int calorieTarget,
+  required double weightKg,
+  double proteinPerKg = 1.6,
+  double netCarbLimitG = 25,
+  bool trainingDay = false,
+}) {
+  final protein = weightKg * (proteinPerKg + (trainingDay ? 0.2 : 0));
+  final carbs = netCarbLimitG.clamp(20, 50).toDouble();
+  final fatFloor = weightKg * 0.6; // lemak minimum untuk hormon & rasa kenyang
+  var fat = (calorieTarget - protein * 4 - carbs * 4) / 9;
+  String? warn;
+  if (fat < fatFloor) {
+    fat = fatFloor;
+    warn = 'Sasaran kalori terlalu rendah untuk protein + lemak minimum. '
+        'Naikkan kalori atau kurangkan protein/kg.';
+  }
+  return KetoTargets(
+    calories: calorieTarget,
+    proteinG: math.max(0, protein),
+    fatG: math.max(0, fat),
+    netCarbsG: carbs,
+    warning: warn,
+  );
+}
+
+/// Baki harian → digunakan untuk cadangkan resepi yang MUAT dalam tingkap makan.
+class DailyBudget {
+  const DailyBudget({required this.remainingCalories, required this.remainingNetCarbs, required this.remainingProtein});
+  final double remainingCalories, remainingNetCarbs, remainingProtein;
+}
+```
+
+### `lib/features/fasting/logic/weekly_52.dart`
+
+```dart
+/// 5:2 = 2 hari tak berurutan dengan 500–600 kcal, 5 hari makan normal.
+/// Ia bukan timer — ia BERSEPADU dengan modul kalori sedia ada (set target harian).
+class Weekly52 {
+  const Weekly52({this.fastWeekdays = const {2, 5}, this.fastDayCalories = 600});
+
+  final Set<int> fastWeekdays; // 1=Isn … 7=Ahd (default Selasa & Jumaat)
+  final int fastDayCalories;
+
+  bool isFastDay(DateTime d) => fastWeekdays.contains(d.weekday);
+
+  int calorieTargetFor(DateTime d, {required int normalTarget}) =>
+      isFastDay(d) ? fastDayCalories : normalTarget;
+
+  String labelFor(DateTime d) =>
+      isFastDay(d) ? 'Hari 5:2 · $fastDayCalories kcal' : 'Hari makan biasa';
+}
+```
+
+---
+
+## 4. Persistence
+
+### `lib/features/fasting/data/fasting_repository.dart`
+
+```dart
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/fasting_session.dart';
+import '../models/fasting_settings.dart';
+import '../models/fasting_stats.dart' show dayKey;
+
+class PendingAction {
+  const PendingAction(this.actionId, this.payload, this.at);
+  final String actionId;
+  final String? payload;
+  final DateTime at;
+}
+
+/// Lapisan storan. Tukar ke Drift/Hive/API bila perlu — controller tak berubah.
+class FastingRepository {
+  FastingRepository(this.prefs);
+  final SharedPreferences prefs;
+
+  static const kSettings = 'fasting.settings.v1';
+  static const kActive = 'fasting.active.v1';
+  static const kHistory = 'fasting.history.v1';
+  static const kPending = 'fasting.pending_action.v1';
+  static const kWater = 'fasting.water.v1';
+  static const kOnboarded = 'fasting.onboarded.v1';
+  static const int historyCap = 500;
+
+  FastingSettings loadSettings() {
+    final raw = prefs.getString(kSettings);
+    if (raw == null) return const FastingSettings();
+    try {
+      return FastingSettings.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return const FastingSettings();
+    }
+  }
+
+  Future<void> saveSettings(FastingSettings s) =>
+      prefs.setString(kSettings, jsonEncode(s.toJson()));
+
+  FastingSession? loadActive() {
+    final raw = prefs.getString(kActive);
+    if (raw == null) return null;
+    try {
+      return FastingSession.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveActive(FastingSession? s) => s == null
+      ? prefs.remove(kActive)
+      : prefs.setString(kActive, jsonEncode(s.toJson()));
+
+  List<FastingSession> loadHistory() {
+    final raw = prefs.getString(kHistory);
+    if (raw == null) return [];
+    try {
+      final list = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
+      final out = list.map(FastingSession.fromJson).toList()
+        ..sort((a, b) => b.startAt.compareTo(a.startAt));
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveHistory(List<FastingSession> h) => prefs.setString(
+        kHistory,
+        jsonEncode(h.take(historyCap).map((e) => e.toJson()).toList()),
+      );
+
+  // ——— Aksi notifikasi dari background isolate ———
+  Future<void> writePendingAction(PendingAction a) => prefs.setString(
+      kPending, jsonEncode({'a': a.actionId, 'p': a.payload, 't': a.at.toIso8601String()}));
+
+  PendingAction? takePendingAction() {
+    final raw = prefs.getString(kPending);
+    if (raw == null) return null;
+    prefs.remove(kPending);
+    try {
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      return PendingAction(j['a'] as String, j['p'] as String?, DateTime.parse(j['t'] as String));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ——— Hidrasi ———
+  int waterCups(DateTime day) => prefs.getInt('$kWater.${dayKey(day)}') ?? 0;
+  Future<void> setWaterCups(DateTime day, int cups) =>
+      prefs.setInt('$kWater.${dayKey(day)}', cups.clamp(0, 30).toInt());
+
+  bool get onboarded => prefs.getBool(kOnboarded) ?? false;
+  Future<void> setOnboarded() => prefs.setBool(kOnboarded, true);
+}
+```
+
+---
+
+## 5. Notifikasi
+
+### `lib/features/fasting/services/notification_planner.dart`
+
+```dart
+import '../logic/fasting_engine.dart';
+import '../models/fasting_protocol.dart';
+import '../models/fasting_settings.dart';
+
+class NotificationChannels {
+  static const core = 'fasting_core';       // mula/tamat puasa (time-sensitive)
+  static const reminder = 'fasting_reminder';
+  static const hydration = 'fasting_hydration';
+  static const weekly = 'fasting_weekly';
+}
+
+class ReminderRequest {
+  const ReminderRequest({
+    required this.id,
+    required this.at,
+    required this.title,
+    required this.body,
+    required this.channelId,
+    this.payload,
+    this.critical = false,
+    this.actions = const <String>[],
+    this.repeat, // 'daily' | 'weekly'
+  });
+
+  final int id;
+  final DateTime at; // waktu tempatan (DateTime local)
+  final String title, body, channelId;
+  final String? payload;
+  final bool critical;
+  final List<String> actions;
+  final String? repeat;
+}
+
+/// Penjana notifikasi TULEN. Semua ID stabil → boleh cancel & reschedule tanpa duplikasi.
+class NotificationPlanner {
+  const NotificationPlanner._();
+
+  static const idDailyStart = 1000;
+  static const idWeekly = 1001;
+  static const idPreEnd = 1010;
+  static const idEnd = 1011;
+  static const idWindowClosing = 1012;
+  static const idWindowClosed = 1013;
+  static const idMilestoneBase = 1020; // +index
+  static const idHydrationBase = 1030; // +index (max 8)
+  static const idLogMeal = 1040;
+
+  static Set<int> get managedIds => {
+        idDailyStart, idWeekly, idPreEnd, idEnd, idWindowClosing,
+        idWindowClosed, idLogMeal,
+        ...List.generate(8, (i) => idMilestoneBase + i),
+        ...List.generate(8, (i) => idHydrationBase + i),
+      };
+
+  static String _hhmm(DateTime d) =>
+      '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+
+  static bool _allowed(DateTime at, FastingSettings s, {bool critical = false}) {
+    if (critical && s.allowCriticalInQuiet) return true;
+    return !s.inQuiet(at.hour * 60 + at.minute);
+  }
+
+  static List<ReminderRequest> build({
+    required FastingSettings s,
+    required FastingProtocol p,
+    required FastingSnapshot snap,
+    required DateTime now,
+  }) {
+    final out = <ReminderRequest>[];
+    final horizon = now.add(const Duration(seconds: 20));
+
+    void add(ReminderRequest r) {
+      if (r.at.isAfter(horizon) && _allowed(r.at, s, critical: r.critical)) out.add(r);
+    }
+
+    // ——— A. Sedang berpuasa ———
+    if (snap.isFasting && snap.session != null) {
+      final ses = snap.session!;
+      final end = ses.plannedEndAt.toLocal();
+      final fastH = ses.targetMinutes / 60.0;
+
+      if (s.notifyPreEnd && ses.targetMinutes > s.preEndMinutes + 30) {
+        add(ReminderRequest(
+          id: idPreEnd,
+          at: end.subtract(Duration(minutes: s.preEndMinutes)),
+          title: 'Tinggal ${s.preEndMinutes} minit ⏳',
+          body: 'Puasa ${p.ratio} anda hampir selesai. Sediakan hidangan '
+              'tinggi protein untuk buka puasa.',
+          channelId: NotificationChannels.reminder,
+          payload: 'fasting:pre_end',
+          actions: const ['SNOOZE_15'],
+        ));
+      }
+
+      if (s.notifyEnd) {
+        add(ReminderRequest(
+          id: idEnd,
+          at: end,
+          title: 'Puasa ${fastH.toStringAsFixed(0)} jam selesai 🎉',
+          body: 'Tingkap makan dibuka hingga '
+              '${_hhmm(end.add(Duration(minutes: ses.eatMinutes)))}. '
+              'Mula dengan protein + sayur, bukan gula.',
+          channelId: NotificationChannels.core,
+          critical: true,
+          payload: 'fasting:end',
+          actions: const ['LOG_MEAL', 'START_NEXT'],
+        ));
+      }
+
+      // Pencapaian fasa (12j, 16j, 18j, 24j)
+      if (s.notifyMilestones) {
+        const marks = [12, 16, 18, 24, 30, 36];
+        for (var i = 0; i < marks.length && i < 8; i++) {
+          final h = marks[i];
+          if (h >= ses.targetMinutes / 60.0) break;
+          final at = ses.startAt.toLocal().add(Duration(hours: h));
+          add(ReminderRequest(
+            id: idMilestoneBase + i,
+            at: at,
+            title: '$h jam berpuasa 🔥',
+            body: h >= 16
+                ? 'Keton meningkat. Rasa lapar biasanya menurun selepas ini. Teruskan air kosong.'
+                : 'Glikogen menyusut — badan mula guna lemak sebagai tenaga.',
+            channelId: NotificationChannels.reminder,
+            payload: 'fasting:milestone:$h',
+          ));
+        }
+      }
+
+      // Hidrasi + elektrolit (maks 8 sepanjang sesi)
+      if (s.notifyHydration) {
+        final step = Duration(hours: s.hydrationEveryHours.clamp(1, 6).toInt());
+        var t = ses.startAt.toLocal().add(step);
+        for (var i = 0; i < 8 && t.isBefore(end.subtract(const Duration(minutes: 45))); i++) {
+          add(ReminderRequest(
+            id: idHydrationBase + i,
+            at: t,
+            title: 'Air + elektrolit 💧',
+            body: fastH >= 18
+                ? 'Segelas air dengan sedikit garam himalaya/elektrolit tanpa gula membantu elak pening.'
+                : 'Segelas air kosong. Lapar kadangkala hanya dahaga.',
+            channelId: NotificationChannels.hydration,
+            payload: 'fasting:water',
+            actions: const ['ADD_WATER'],
+          ));
+          t = t.add(step);
+        }
+      }
+    }
+
+    // ——— B. Tingkap makan sedang dibuka ———
+    if (snap.isEating && snap.eatingEnd != null) {
+      final close = snap.eatingEnd!.toLocal();
+      final open = snap.eatingStart!.toLocal();
+
+      if (s.notifyWindowClosing) {
+        add(ReminderRequest(
+          id: idWindowClosing,
+          at: close.subtract(Duration(minutes: s.preEndMinutes)),
+          title: 'Tingkap makan tutup dalam ${s.preEndMinutes} minit 🍽️',
+          body: 'Habiskan hidangan terakhir sekarang supaya tidur anda tidak terganggu.',
+          channelId: NotificationChannels.core,
+          critical: true,
+          payload: 'fasting:window_closing',
+          actions: const ['START_FAST', 'SNOOZE_15'],
+        ));
+      }
+      if (s.notifyWindowClosed) {
+        add(ReminderRequest(
+          id: idWindowClosed,
+          at: close,
+          title: 'Tingkap makan ditutup 🌙',
+          body: 'Puasa ${p.ratio} bermula. Air kosong, teh/kopi tanpa gula sahaja.',
+          channelId: NotificationChannels.core,
+          critical: true,
+          payload: 'fasting:window_closed',
+          actions: const ['START_FAST'],
+        ));
+      }
+      // Peringatan log kalori — jembatan ke modul kalori sedia ada
+      add(ReminderRequest(
+        id: idLogMeal,
+        at: open.add(const Duration(minutes: 20)),
+        title: 'Log hidangan buka puasa anda 📝',
+        body: s.ketoMode
+            ? 'Sasaran: protein dahulu, net carb ≤ ${s.netCarbLimitG.round()} g hari ini.'
+            : 'Log sekarang supaya baki kalori harian anda tepat.',
+        channelId: NotificationChannels.reminder,
+        payload: 'fasting:log_meal',
+        actions: const ['LOG_MEAL'],
+      ));
+    }
+
+    // ——— C. Idle: peringatan mula harian ———
+    if (s.notifyDailyStart && !snap.isFasting) {
+      final next = FastingEngine.nextPlannedStart(dailyStartMinute: s.dailyStartMinute, now: now);
+      add(ReminderRequest(
+        id: idDailyStart,
+        at: next,
+        title: 'Masa untuk mula puasa ${p.ratio} 🌙',
+        body: 'Hidangan terakhir selesai? Ketik untuk mulakan pemasa.',
+        channelId: NotificationChannels.reminder,
+        payload: 'fasting:start_prompt',
+        actions: const ['START_FAST', 'SNOOZE_15'],
+        repeat: 'daily',
+      ));
+    }
+
+    // ——— D. Ringkasan mingguan (Ahad 19:00) ———
+    if (s.notifyWeekly) {
+      var d = DateTime(now.year, now.month, now.day, 19, 0);
+      while (d.weekday != DateTime.sunday || !d.isAfter(now)) {
+        d = d.add(const Duration(days: 1));
+        d = DateTime(d.year, d.month, d.day, 19, 0);
+      }
+      add(ReminderRequest(
+        id: idWeekly,
+        at: d,
+        title: 'Ringkasan minggu anda 📊',
+        body: 'Lihat streak, jam puasa & cadangan protokol minggu depan.',
+        channelId: NotificationChannels.weekly,
+        payload: 'fasting:weekly',
+        repeat: 'weekly',
+      ));
+    }
+
+    out.sort((a, b) => a.at.compareTo(b.at));
+    return out;
+  }
+}
+```
+
+### `lib/features/fasting/services/notification_service.dart`
+
+```dart
+import 'dart:convert';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:timezone/data/latest_all.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
+
+import 'notification_planner.dart';
+
+/// Aksi notifikasi (butang)
+class NotificationActions {
+  static const startFast = 'START_FAST';
+  static const startNext = 'START_NEXT';
+  static const endFast = 'END_FAST';
+  static const snooze = 'SNOOZE_15';
+  static const addWater = 'ADD_WATER';
+  static const logMeal = 'LOG_MEAL';
+}
+
+/// Handler background MESTI top-level + pragma. Ia hanya tulis "pending action";
+/// isolate utama proses bila app resume → elak race condition pada storan.
+@pragma('vm:entry-point')
+void onBackgroundNotificationResponse(NotificationResponse response) async {
+  final action = response.actionId;
+  if (action == null || action.isEmpty) return;
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setString(
+    'fasting.pending_action.v1',
+    jsonEncode({
+      'a': action,
+      'p': response.payload,
+      't': DateTime.now().toUtc().toIso8601String(),
+    }),
+  );
+}
+
+class NotificationService {
+  NotificationService._();
+  static final NotificationService instance = NotificationService._();
+
+  final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
+  bool _ready = false;
+  bool _exactAllowed = true;
+
+  /// Dipanggil dari main() dan bila app resume (zon masa mungkin berubah).
+  Future<void> init({
+    required void Function(NotificationResponse) onTap,
+  }) async {
+    if (_ready) {
+      await _syncTimeZone();
+      return;
+    }
+
+    tzdata.initializeTimeZones();
+    await _syncTimeZone();
+
+    const android = AndroidInitializationSettings('@mipmap/ic_launcher');
+    final ios = DarwinInitializationSettings(
+      requestAlertPermission: false,
+      requestBadgePermission: false,
+      requestSoundPermission: false,
+      defaultPresentAlert: true,
+      defaultPresentSound: true,
+      notificationCategories: [
+        DarwinNotificationCategory('fasting_core', actions: [
+          DarwinNotificationAction.plain(NotificationActions.startFast, 'Mula puasa'),
+          DarwinNotificationAction.plain(NotificationActions.logMeal, 'Log makanan'),
+          DarwinNotificationAction.plain(NotificationActions.snooze, 'Tunda 15 min'),
+        ]),
+        DarwinNotificationCategory('fasting_water', actions: [
+          DarwinNotificationAction.plain(NotificationActions.addWater, '+1 cawan 💧'),
+        ]),
+      ],
+    );
+
+    await _plugin.initialize(
+      InitializationSettings(android: android, iOS: ios),
+      onDidReceiveNotificationResponse: onTap,
+      onDidReceiveBackgroundNotificationResponse: onBackgroundNotificationResponse,
+    );
+
+    await _createChannels();
+    _ready = true;
+  }
+
+  Future<void> _syncTimeZone() async {
+    try {
+      final name = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(name));
+    } catch (_) {
+      tz.setLocalLocation(tz.getLocation('Asia/Kuala_Lumpur'));
+    }
+  }
+
+  Future<void> _createChannels() async {
+    final a = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+    if (a == null) return;
+    await a.createNotificationChannel(const AndroidNotificationChannel(
+      NotificationChannels.core, 'Puasa · Mula & Tamat',
+      description: 'Permulaan dan penamat puasa serta tingkap makan.',
+      importance: Importance.high,
+    ));
+    await a.createNotificationChannel(const AndroidNotificationChannel(
+      NotificationChannels.reminder, 'Puasa · Peringatan',
+      description: 'Peringatan mula harian dan pencapaian fasa.',
+      importance: Importance.defaultImportance,
+    ));
+    await a.createNotificationChannel(const AndroidNotificationChannel(
+      NotificationChannels.hydration, 'Puasa · Air & Elektrolit',
+      description: 'Peringatan hidrasi semasa berpuasa.',
+      importance: Importance.low,
+    ));
+    await a.createNotificationChannel(const AndroidNotificationChannel(
+      NotificationChannels.weekly, 'Puasa · Ringkasan Mingguan',
+      importance: Importance.low,
+    ));
+  }
+
+  Future<bool> requestPermissions() async {
+    var granted = true;
+    if (Platform.isAndroid) {
+      final a = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      granted = (await a?.requestNotificationsPermission()) ?? true;
+      _exactAllowed = (await a?.canScheduleExactNotifications()) ?? false;
+      if (!_exactAllowed) {
+        // Android 12+: bawa user ke setting "Alarms & reminders"
+        await a?.requestExactAlarmsPermission();
+        _exactAllowed = (await a?.canScheduleExactNotifications()) ?? false;
+      }
+    } else if (Platform.isIOS) {
+      final i = _plugin.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>();
+      granted = (await i?.requestPermissions(alert: true, badge: true, sound: true)) ?? false;
+    }
+    return granted;
+  }
+
+  NotificationDetails _details(ReminderRequest r) {
+    final androidActions = <AndroidNotificationAction>[
+      for (final a in r.actions)
+        AndroidNotificationAction(a, _label(a), showsUserInterface: a == NotificationActions.logMeal),
+    ];
+
+    return NotificationDetails(
+      android: AndroidNotificationDetails(
+        r.channelId,
+        _channelName(r.channelId),
+        channelDescription: 'Intermittent fasting',
+        importance: r.critical ? Importance.high : Importance.defaultImportance,
+        priority: r.critical ? Priority.high : Priority.defaultPriority,
+        category: r.critical ? AndroidNotificationCategory.alarm : AndroidNotificationCategory.reminder,
+        styleInformation: BigTextStyleInformation(r.body, contentTitle: r.title),
+        actions: androidActions,
+        ongoing: false,
+        autoCancel: true,
+        visibility: NotificationVisibility.public,
+      ),
+      iOS: DarwinNotificationDetails(
+        categoryIdentifier: r.channelId == NotificationChannels.hydration
+            ? 'fasting_water'
+            : 'fasting_core',
+        threadIdentifier: r.channelId,
+        interruptionLevel: r.critical
+            ? InterruptionLevel.timeSensitive
+            : InterruptionLevel.active,
+        presentAlert: true, presentSound: true, presentBadge: false,
+      ),
+    );
+  }
+
+  String _channelName(String id) => switch (id) {
+        NotificationChannels.core => 'Puasa · Mula & Tamat',
+        NotificationChannels.hydration => 'Puasa · Air & Elektrolit',
+        NotificationChannels.weekly => 'Puasa · Ringkasan Mingguan',
+        _ => 'Puasa · Peringatan',
+      };
+
+  String _label(String action) => switch (action) {
+        NotificationActions.startFast => 'Mula puasa',
+        NotificationActions.startNext => 'Mula puasa seterusnya',
+        NotificationActions.endFast => 'Tamatkan',
+        NotificationActions.snooze => 'Tunda 15 min',
+        NotificationActions.addWater => '+1 cawan 💧',
+        NotificationActions.logMeal => 'Log makanan',
+        _ => action,
+      };
+
+  DateTimeComponents? _components(String? repeat) => switch (repeat) {
+        'daily' => DateTimeComponents.time,
+        'weekly' => DateTimeComponents.dayOfWeekAndTime,
+        _ => null,
+      };
+
+  /// Ganti SEMUA peringatan yang dimiliki modul IF (idempoten).
+  Future<void> sync(List<ReminderRequest> requests, {required bool preferExact}) async {
+    if (!_ready) return;
+    for (final id in NotificationPlanner.managedIds) {
+      await _plugin.cancel(id);
+    }
+    final mode = (preferExact && _exactAllowed)
+        ? AndroidScheduleMode.exactAllowWhileIdle
+        : AndroidScheduleMode.inexactAllowWhileIdle;
+
+    for (final r in requests) {
+      try {
+        await _plugin.zonedSchedule(
+          r.id, r.title, r.body,
+          tz.TZDateTime.from(r.at, tz.local),
+          _details(r),
+          androidScheduleMode: mode,
+          uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+          payload: r.payload,
+          matchDateTimeComponents: _components(r.repeat),
+        );
+      } catch (e) {
+        // Fallback: exact alarm ditolak OEM → jangan biarkan pengguna tiada notifikasi
+        try {
+          await _plugin.zonedSchedule(
+            r.id, r.title, r.body, tz.TZDateTime.from(r.at, tz.local), _details(r),
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+            payload: r.payload,
+            matchDateTimeComponents: _components(r.repeat),
+          );
+        } catch (e2) {
+          debugPrint('IF notif gagal [$r.id]: $e2');
+        }
+      }
+    }
+  }
+
+  Future<void> showNow({
+    required int id, required String title, required String body,
+    String channel = NotificationChannels.core, String? payload,
+  }) =>
+      _plugin.show(
+        id, title, body,
+        _details(ReminderRequest(
+          id: id, at: DateTime.now(), title: title, body: body,
+          channelId: channel, payload: payload, critical: true,
+        )),
+        payload: payload,
+      );
+
+  Future<void> cancelAll() async {
+    for (final id in NotificationPlanner.managedIds) {
+      await _plugin.cancel(id);
+    }
+  }
+
+  Future<List<PendingNotificationRequest>> pending() => _plugin.pendingNotificationRequests();
+}
+```
+
+---
+
+## 6. Controller (otak yang menyambung semuanya)
+
+### `lib/features/fasting/fasting_controller.dart`
+
+```dart
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:uuid/uuid.dart';
+
+import 'data/fasting_repository.dart';
+import 'logic/fasting_coach.dart';
+import 'logic/fasting_engine.dart';
+import 'models/fasting_protocol.dart';
+import 'models/fasting_session.dart';
+import 'models/fasting_settings.dart';
+import 'models/fasting_stats.dart';
+import 'services/notification_planner.dart';
+import 'services/notification_service.dart';
+
+class FastingController extends ChangeNotifier with WidgetsBindingObserver {
+  FastingController({required this.repo, required this.notifications});
+
+  final FastingRepository repo;
+  final NotificationService notifications;
+  final _uuid = const Uuid();
+
+  FastingSettings settings = const FastingSettings();
+  List<FastingSession> history = [];
+  FastingSession? active;
+  DateTime _now = DateTime.now();
+  Timer? _ticker;
+  int _waterCups = 0;
+  bool _loading = true;
+  String? lastError;
+
+  /// Dipanggil bila pengguna ketik notifikasi "log makanan" → sambung ke router anda.
+  void Function(String route)? onNavigate;
+
+  bool get isLoading => _loading;
+  DateTime get now => _now;
+  int get waterCups => _waterCups;
+
+  FastingProtocol get protocol =>
+      FastingProtocol.resolve(settings.protocolId, customMinutes: settings.customFastMinutes);
+
+  FastingSession? get _lastCompleted {
+    for (final s in history) {
+      if (s.endedAt != null) return s;
+    }
+    return null;
+  }
+
+  FastingSnapshot get snapshot => FastingEngine.evaluate(
+        protocol: protocol, active: active, lastCompleted: _lastCompleted, now: _now);
+
+  FastingStats get stats => FastingStats.from(history, now: _now);
+
+  CoachAdvice? get advice => FastingCoach.advise(
+        stats: stats, current: protocol,
+        allowAdvanced: settings.allowAdvanced,
+        dailyStartMinute: settings.dailyStartMinute,
+      );
+
+  // ─────────────────────────── lifecycle ───────────────────────────
+  Future<void> load() async {
+    settings = repo.loadSettings();
+    history = repo.loadHistory();
+    active = repo.loadActive();
+    _waterCups = repo.waterCups(DateTime.now());
+    _now = DateTime.now();
+
+    await _consumePendingAction();
+    await _autoCloseIfNeeded(notify: false);
+    await rescheduleNotifications();
+
+    _loading = false;
+    _startTicker();
+    WidgetsBinding.instance.addObserver(this);
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _now = DateTime.now();
+      _waterCups = repo.waterCups(_now);
+      unawaited(_consumePendingAction());
+      unawaited(_autoCloseIfNeeded());
+      unawaited(rescheduleNotifications()); // zon masa/OEM mungkin berubah
+      _startTicker();
+      notifyListeners();
+    } else if (state == AppLifecycleState.paused) {
+      _ticker?.cancel();
+    }
+  }
+
+  void _startTicker() {
+    _ticker?.cancel();
+    final interval = snapshot.isFasting ? const Duration(seconds: 1) : const Duration(seconds: 30);
+    _ticker = Timer.periodic(interval, (_) async {
+      _now = DateTime.now();
+      if (FastingEngine.shouldAutoClose(active, _now)) {
+        await _autoCloseIfNeeded();
+      }
+      notifyListeners();
+    });
+  }
+
+  // ─────────────────────────── commands ───────────────────────────
+  Future<bool> startFast({DateTime? startAt, int? targetMinutes, String? protocolId}) async {
+    if (active != null && active!.isActive) {
+      lastError = 'Anda sudah mempunyai sesi puasa aktif.';
+      notifyListeners();
+      return false;
+    }
+    final p = protocolId != null
+        ? FastingProtocol.resolve(protocolId, customMinutes: settings.customFastMinutes)
+        : protocol;
+    final target = targetMinutes ?? p.fastMinutes;
+
+    final err = FastingEngine.validateTarget(
+      targetMinutes: target,
+      allowAdvanced: settings.allowAdvanced || p.fastMinutes == target && !p.needsConsent,
+      completedSessions: stats.completedSessions,
+    );
+    if (err != null) {
+      lastError = err;
+      notifyListeners();
+      return false;
+    }
+
+    final start = (startAt ?? DateTime.now()).toUtc();
+    if (start.isAfter(DateTime.now().toUtc().add(const Duration(minutes: 5)))) {
+      lastError = 'Waktu mula tidak boleh pada masa hadapan.';
+      notifyListeners();
+      return false;
+    }
+
+    active = FastingSession.start(
+      id: _uuid.v4(), protocolId: p.id, protocolName: p.name,
+      startAt: start, targetMinutes: target, eatMinutes: p.eatMinutes,
+    );
+    await repo.saveActive(active);
+    if (protocolId != null) {
+      settings = settings.copyWith(protocolId: protocolId, dailyStartMinute: p.defaultStartMinute);
+      await repo.saveSettings(settings);
+    }
+    lastError = null;
+    await rescheduleNotifications();
+    _startTicker();
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> endFast({DateTime? at, String? note, int? rating}) async {
+    final s = active;
+    if (s == null || !s.isActive) return;
+    final end = (at ?? DateTime.now()).toUtc();
+    final closed = s.copyWith(
+      endedAt: end.isBefore(s.startAt) ? s.startAt : end,
+      note: note, rating: rating,
+    );
+    active = null;
+    history = [closed, ...history];
+    await repo.saveActive(null);
+    await repo.saveHistory(history);
+    await rescheduleNotifications();
+    _startTicker();
+    notifyListeners();
+  }
+
+  /// "Sambung 1 jam" — untuk pengguna yang mahu lanjutkan (opsyen lanjutan sahaja).
+  Future<void> extendFast(Duration by) async {
+    final s = active;
+    if (s == null || !s.isActive) return;
+    final newTarget = (s.targetMinutes + by.inMinutes).clamp(0, 36 * 60).toInt();
+    active = s.copyWith(
+      targetMinutes: newTarget,
+      plannedEndAt: s.startAt.add(Duration(minutes: newTarget)),
+    );
+    await repo.saveActive(active);
+    await rescheduleNotifications();
+    notifyListeners();
+  }
+
+  /// "Terlupa tekan mula" — betulkan waktu mula & kira semula tamat.
+  Future<void> correctStart(DateTime newStart) async {
+    final s = active;
+    if (s == null || !s.isActive) return;
+    final st = newStart.toUtc();
+    active = s.copyWith(startAt: st, plannedEndAt: st.add(Duration(minutes: s.targetMinutes)));
+    await repo.saveActive(active);
+    await rescheduleNotifications();
+    notifyListeners();
+  }
+
+  Future<void> updateSettings(FastingSettings next) async {
+    settings = next;
+    await repo.saveSettings(next);
+    await rescheduleNotifications();
+    notifyListeners();
+  }
+
+  Future<void> setWater(int cups) async {
+    _waterCups = cups.clamp(0, 30).toInt();
+    await repo.setWaterCups(DateTime.now(), _waterCups);
+    notifyListeners();
+  }
+
+  Future<void> deleteSession(String id) async {
+    history = history.where((s) => s.id != id).toList();
+    await repo.saveHistory(history);
+    await rescheduleNotifications();
+    notifyListeners();
+  }
+
+  // ─────────────────────────── internal ───────────────────────────
+  Future<void> _autoCloseIfNeeded({bool notify = true}) async {
+    if (!FastingEngine.shouldAutoClose(active, DateTime.now())) return;
+    final s = active!;
+    final closed = s.copyWith(endedAt: s.plannedEndAt, autoClosed: true);
+    active = null;
+    history = [closed, ...history];
+    await repo.saveActive(null);
+    await repo.saveHistory(history);
+    if (notify) {
+      await notifications.showNow(
+        id: NotificationPlanner.idEnd,
+        title: 'Puasa ${(s.targetMinutes / 60).toStringAsFixed(0)} jam selesai 🎉',
+        body: 'Tingkap makan dibuka. Protein dahulu, kemudian sayur & lemak baik.',
+        payload: 'fasting:end',
+      );
+    }
+    await rescheduleNotifications();
+    _startTicker();
+    notifyListeners();
+  }
+
+  Future<void> rescheduleNotifications() async {
+    final reqs = NotificationPlanner.build(
+      s: settings, p: protocol, snap: snapshot, now: DateTime.now());
+    await notifications.sync(reqs, preferExact: settings.useExactAlarms);
+  }
+
+  Future<void> _consumePendingAction() async {
+    final pending = repo.takePendingAction();
+    if (pending == null) return;
+    await handleAction(pending.actionId, payload: pending.payload);
+  }
+
+  Future<void> handleAction(String? actionId, {String? payload}) async {
+    switch (actionId) {
+      case NotificationActions.startFast:
+      case NotificationActions.startNext:
+        if (active == null) await startFast();
+        break;
+      case NotificationActions.endFast:
+        await endFast();
+        break;
+      case NotificationActions.addWater:
+        await setWater(_waterCups + 1);
+        break;
+      case NotificationActions.snooze:
+        final base = payload ?? 'fasting:snooze';
+        await notifications.sync([
+          ReminderRequest(
+            id: 1090,
+            at: DateTime.now().add(const Duration(minutes: 15)),
+            title: 'Peringatan ditunda ⏰',
+            body: 'Sedia untuk teruskan pelan puasa anda?',
+            channelId: NotificationChannels.reminder,
+            payload: base,
+            actions: const [NotificationActions.startFast],
+          ),
+        ], preferExact: settings.useExactAlarms);
+        break;
+      case NotificationActions.logMeal:
+        onNavigate?.call('/recipes?filter=keto');
+        break;
+      default:
+        if (payload != null) onNavigate?.call('/fasting');
+    }
+    notifyListeners();
+  }
+}
+```
+
+---
+
+## 7. Dashboard UI/UX
+
+### `lib/features/fasting/ui/widgets/fasting_ring.dart`
+
+```dart
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+
+class FastingRing extends StatelessWidget {
+  const FastingRing({
+    super.key,
+    required this.progress,
+    required this.color,
+    required this.child,
+    this.size = 260,
+    this.stroke = 18,
+    this.trackColor,
+    this.showTicks = true,
+  });
+
+  final double progress;
+  final Color color;
+  final Widget child;
+  final double size, stroke;
+  final Color? trackColor;
+  final bool showTicks;
+
+  @override
+  Widget build(BuildContext context) {
+    final track = trackColor ?? Theme.of(context).colorScheme.surfaceContainerHighest;
+    return SizedBox(
+      width: size, height: size,
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: progress.clamp(0.0, 1.0).toDouble()),
+        duration: const Duration(milliseconds: 700),
+        curve: Curves.easeOutCubic,
+        builder: (_, value, __) => CustomPaint(
+          painter: _RingPainter(
+            progress: value, color: color, track: track,
+            stroke: stroke, showTicks: showTicks,
+          ),
+          child: Center(child: child),
+        ),
+      ),
+    );
+  }
+}
+
+class _RingPainter extends CustomPainter {
+  _RingPainter({
+    required this.progress, required this.color, required this.track,
+    required this.stroke, required this.showTicks,
+  });
+
+  final double progress, stroke;
+  final Color color, track;
+  final bool showTicks;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = (size.shortestSide - stroke) / 2;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+
+    canvas.drawCircle(
+      center, radius,
+      Paint()
+        ..color = track
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke,
+    );
+
+    if (showTicks) {
+      final tick = Paint()
+        ..color = track.withOpacity(0.9)
+        ..strokeWidth = 2
+        ..strokeCap = StrokeCap.round;
+      for (var i = 0; i < 24; i++) {
+        final a = -math.pi / 2 + (2 * math.pi * i / 24);
+        final r1 = radius - stroke / 2 - 4;
+        final r2 = r1 - (i % 6 == 0 ? 8 : 4);
+        canvas.drawLine(
+          center + Offset(math.cos(a) * r1, math.sin(a) * r1),
+          center + Offset(math.cos(a) * r2, math.sin(a) * r2),
+          tick..color = (i / 24) <= progress ? color.withOpacity(0.45) : track,
+        );
+      }
+    }
+
+    if (progress <= 0) return;
+
+    final sweep = 2 * math.pi * progress;
+    final arcPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..shader = SweepGradient(
+        colors: [color.withOpacity(0.45), color],
+        stops: const [0.0, 1.0],
+        transform: const GradientRotation(-math.pi / 2),
+      ).createShader(rect);
+
+    canvas.drawArc(rect, -math.pi / 2, sweep, false, arcPaint);
+
+    final endAngle = -math.pi / 2 + sweep;
+    final dot = center + Offset(math.cos(endAngle) * radius, math.sin(endAngle) * radius);
+    canvas.drawCircle(dot, stroke * 0.62, Paint()..color = Colors.white);
+    canvas.drawCircle(dot, stroke * 0.42, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_RingPainter old) =>
+      old.progress != progress || old.color != color || old.track != track;
+}
+```
+
+### `lib/features/fasting/ui/widgets/day_window_bar.dart`
+
+```dart
+import 'package:flutter/material.dart';
+
+/// Bar 24 jam: segmen puasa (ungu) vs tingkap makan (hijau) + jarum "sekarang".
+class DayWindowBar extends StatelessWidget {
+  const DayWindowBar({
+    super.key,
+    required this.fastStartMinute,
+    required this.eatMinutes,
+    required this.nowMinute,
+    this.fastColor = const Color(0xFF5C6BC0),
+    this.eatColor = const Color(0xFF26A69A),
+  });
+
+  final int fastStartMinute, eatMinutes, nowMinute;
+  final Color fastColor, eatColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          height: 34,
+          child: CustomPaint(
+            size: const Size(double.infinity, 34),
+            painter: _WindowPainter(
+              eatStart: fastStartMinute % 1440,
+              eatMinutes: eatMinutes,
+              nowMinute: nowMinute,
+              fastColor: fastColor, eatColor: eatColor,
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: const [
+            _Tick('00'), _Tick('06'), _Tick('12'), _Tick('18'), _Tick('24'),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _Tick extends StatelessWidget {
+  const _Tick(this.t);
+  final String t;
+  @override
+  Widget build(BuildContext context) => Text(t,
+      style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Colors.grey));
+}
+
+class _WindowPainter extends CustomPainter {
+  _WindowPainter({
+    required this.eatStart, required this.eatMinutes, required this.nowMinute,
+    required this.fastColor, required this.eatColor,
+  });
+  final int eatStart, eatMinutes, nowMinute;
+  final Color fastColor, eatColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final r = RRect.fromRectAndRadius(
+        Offset.zero & size, const Radius.circular(10));
+    canvas.save();
+    canvas.clipRRect(r);
+    canvas.drawRect(Offset.zero & size, Paint()..color = fastColor.withOpacity(0.85));
+
+    final w = size.width;
+    double x(int minute) => w * (minute / 1440.0);
+    final eatPaint = Paint()..color = eatColor;
+
+    final startX = x(eatStart);
+    final widthPx = x(eatMinutes);
+    canvas.drawRect(Rect.fromLTWH(startX, 0, widthPx, size.height), eatPaint);
+    if (startX + widthPx > w) {
+      canvas.drawRect(Rect.fromLTWH(0, 0, startX + widthPx - w, size.height), eatPaint);
+    }
+
+    // jarum sekarang
+    final nx = x(nowMinute);
+    canvas.drawRect(Rect.fromLTWH(nx - 1.5, 0, 3, size.height), Paint()..color = Colors.white);
+    canvas.drawCircle(Offset(nx, size.height / 2), 5, Paint()..color = Colors.white);
+    canvas.drawCircle(Offset(nx, size.height / 2), 3, Paint()..color = Colors.black87);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_WindowPainter o) =>
+      o.eatStart != eatStart || o.eatMinutes != eatMinutes || o.nowMinute != nowMinute;
+}
+```
+
+### `lib/features/fasting/ui/widgets/protocol_picker_sheet.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../fasting_controller.dart';
+import '../../models/fasting_protocol.dart';
+
+class ProtocolPickerSheet extends StatelessWidget {
+  const ProtocolPickerSheet({super.key, this.onPicked});
+  final void Function(FastingProtocol)? onPicked;
+
+  static Future<FastingProtocol?> show(BuildContext context) =>
+      showModalBottomSheet<FastingProtocol>(
+        context: context, isScrollControlled: true, showDragHandle: true,
+        builder: (_) => const ProtocolPickerSheet(),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.watch<FastingController>();
+    return DraggableScrollableSheet(
+      expand: false, initialChildSize: 0.75, maxChildSize: 0.95,
+      builder: (_, scroll) => ListView(
+        controller: scroll,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+        children: [
+          Text('Pilih protokol puasa', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 4),
+          Text('Mula ringan, naik perlahan. Konsisten > ekstrem.',
+              style: Theme.of(context).textTheme.bodySmall),
+          const SizedBox(height: 12),
+          for (final p in FastingProtocol.presets) _tile(context, c, p),
+          _tile(context, c, FastingProtocol.custom(c.settings.customFastMinutes)),
+          const SizedBox(height: 8),
+          const _SafetyNote(),
+        ],
+      ),
+    );
+  }
+
+  Widget _tile(BuildContext context, FastingController c, FastingProtocol p) {
+    final selected = c.settings.protocolId == p.id;
+    final locked = p.needsConsent && !c.settings.allowAdvanced;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: selected ? Theme.of(context).colorScheme.primary : Colors.transparent,
+          width: 2,
+        ),
+      ),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: locked
+              ? Colors.grey.shade300
+              : Theme.of(context).colorScheme.primaryContainer,
+          child: Text(locked ? '🔒' : '${p.fastHours.round()}j',
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+        ),
+        title: Text(p.name),
+        subtitle: Text(locked
+            ? 'Lengkapkan saringan keselamatan untuk buka protokol lanjutan.'
+            : p.tagline),
+        trailing: selected ? const Icon(Icons.check_circle) : null,
+        onTap: () {
+          if (locked) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+              content: Text('Buka Settings → Saringan keselamatan dahulu.')));
+            return;
+          }
+          Navigator.pop(context, p);
+          onPicked?.call(p);
+        },
+      ),
+    );
+  }
+}
+
+class _SafetyNote extends StatelessWidget {
+  const _SafetyNote();
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.amber.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Text(
+          'IF bukan untuk semua orang: hamil/menyusu, bawah 18 tahun, diabetes '
+          '(terutama insulin/sulfonylurea), sejarah gangguan pemakanan, BMI < 18.5, '
+          'atau ubat berkala — dapatkan nasihat doktor dahulu. Maklumat fasa metabolik '
+          'adalah anggaran pendidikan, bukan nasihat perubatan.',
+          style: TextStyle(fontSize: 12, height: 1.4),
+        ),
+      );
+}
+```
+
+### `lib/features/fasting/ui/widgets/fasting_settings_sheet.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../fasting_controller.dart';
+import '../../models/fasting_settings.dart';
+import '../../services/notification_service.dart';
+
+const kRiskOptions = <String, String>{
+  'pregnant': 'Hamil atau menyusu',
+  'under18': 'Berumur bawah 18 tahun',
+  'diabetes': 'Diabetes / ubat gula darah (insulin, sulfonylurea)',
+  'ed': 'Sejarah gangguan pemakanan',
+  'underweight': 'BMI bawah 18.5',
+  'meds': 'Ubat yang perlu diambil bersama makanan',
+  'illness': 'Penyakit buah pinggang/hati atau sedang sakit',
+};
+
+class FastingSettingsSheet extends StatefulWidget {
+  const FastingSettingsSheet({super.key});
+
+  static Future<void> show(BuildContext context) => showModalBottomSheet(
+        context: context, isScrollControlled: true, showDragHandle: true,
+        builder: (_) => const FastingSettingsSheet(),
+      );
+
+  @override
+  State<FastingSettingsSheet> createState() => _FastingSettingsSheetState();
+}
+
+class _FastingSettingsSheetState extends State<FastingSettingsSheet> {
+  late FastingSettings s;
+
+  @override
+  void initState() {
+    super.initState();
+    s = context.read<FastingController>().settings;
+  }
+
+  Future<void> _push() => context.read<FastingController>().updateSettings(s);
+
+  String _fmt(int m) =>
+      '${(m ~/ 60).toString().padLeft(2, '0')}:${(m % 60).toString().padLeft(2, '0')}';
+
+  Future<int?> _pickMinute(int initial) async {
+    final t = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: initial ~/ 60, minute: initial % 60),
+    );
+    return t == null ? null : t.hour * 60 + t.minute;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return DraggableScrollableSheet(
+      expand: false, initialChildSize: 0.85, maxChildSize: 0.95,
+      builder: (_, scroll) => ListView(
+        controller: scroll,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
+        children: [
+          Text('Tetapan puasa', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 12),
+
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.schedule),
+            title: const Text('Waktu mula puasa harian'),
+            subtitle: Text(_fmt(s.dailyStartMinute)),
+            onTap: () async {
+              final m = await _pickMinute(s.dailyStartMinute);
+              if (m != null) { setState(() => s = s.copyWith(dailyStartMinute: m)); await _push(); }
+            },
+          ),
+
+          const Divider(),
+          const Text('Notifikasi', style: TextStyle(fontWeight: FontWeight.bold)),
+          _sw('Peringatan mula harian', s.notifyDailyStart, (v) => s = s.copyWith(notifyDailyStart: v)),
+          _sw('Amaran sebelum puasa tamat', s.notifyPreEnd, (v) => s = s.copyWith(notifyPreEnd: v)),
+          _sw('Puasa selesai (time-sensitive)', s.notifyEnd, (v) => s = s.copyWith(notifyEnd: v)),
+          _sw('Tingkap makan hampir tutup', s.notifyWindowClosing, (v) => s = s.copyWith(notifyWindowClosing: v)),
+          _sw('Tingkap makan ditutup', s.notifyWindowClosed, (v) => s = s.copyWith(notifyWindowClosed: v)),
+          _sw('Pencapaian fasa (12j/16j/…)', s.notifyMilestones, (v) => s = s.copyWith(notifyMilestones: v)),
+          _sw('Air & elektrolit', s.notifyHydration, (v) => s = s.copyWith(notifyHydration: v)),
+          _sw('Ringkasan mingguan', s.notifyWeekly, (v) => s = s.copyWith(notifyWeekly: v)),
+          _sw('Alarm tepat (lebih准时, guna lebih bateri)', s.useExactAlarms, (v) => s = s.copyWith(useExactAlarms: v)),
+
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.notifications_active_outlined),
+            title: const Text('Benarkan notifikasi sistem'),
+            subtitle: const Text('Wajib untuk peringatan berfungsi'),
+            onTap: () async {
+              final ok = await NotificationService.instance.requestPermissions();
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                  content: Text(ok ? 'Notifikasi dibenarkan ✅' : 'Notifikasi masih disekat ⚠️')));
+              await _push();
+            },
+          ),
+
+          const Divider(),
+          const Text('Waktu senyap', style: TextStyle(fontWeight: FontWeight.bold)),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Mula senyap'), subtitle: Text(_fmt(s.quietStartMinute)),
+            onTap: () async {
+              final m = await _pickMinute(s.quietStartMinute);
+              if (m != null) { setState(() => s = s.copyWith(quietStartMinute: m)); await _push(); }
+            },
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Tamat senyap'), subtitle: Text(_fmt(s.quietEndMinute)),
+            onTap: () async {
+              final m = await _pickMinute(s.quietEndMinute);
+              if (m != null) { setState(() => s = s.copyWith(quietEndMinute: m)); await _push(); }
+            },
+          ),
+          _sw('Benarkan amaran kritikal waktu senyap', s.allowCriticalInQuiet,
+              (v) => s = s.copyWith(allowCriticalInQuiet: v)),
+
+          const Divider(),
+          const Text('Keto', style: TextStyle(fontWeight: FontWeight.bold)),
+          _sw('Mod keto (cadangan resepi rendah karbo)', s.ketoMode, (v) => s = s.copyWith(ketoMode: v)),
+          Row(children: [
+            const Expanded(child: Text('Had karbo bersih harian')),
+            Text('${s.netCarbLimitG.round()} g'),
+          ]),
+          Slider(
+            value: s.netCarbLimitG, min: 20, max: 50, divisions: 6,
+            label: '${s.netCarbLimitG.round()} g',
+            onChanged: (v) => setState(() => s = s.copyWith(netCarbLimitG: v)),
+            onChangeEnd: (_) => _push(),
+          ),
+
+          const Divider(),
+          const Text('Saringan keselamatan', style: TextStyle(fontWeight: FontWeight.bold)),
+          const Text('Tandakan yang berkaitan dengan anda. Jika ada, protokol '
+              'lanjutan dikunci dan kami sarankan berjumpa doktor.',
+              style: TextStyle(fontSize: 12)),
+          for (final e in kRiskOptions.entries)
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero, dense: true,
+              title: Text(e.value, style: const TextStyle(fontSize: 13)),
+              value: s.riskFlags.contains(e.key),
+              onChanged: (v) async {
+                final flags = [...s.riskFlags];
+                v == true ? flags.add(e.key) : flags.remove(e.key);
+                setState(() => s = s.copyWith(riskFlags: flags));
+                await _push();
+              },
+            ),
+          _sw('Saya faham IF bukan nasihat perubatan', s.safetyAcknowledged,
+              (v) => s = s.copyWith(safetyAcknowledged: v)),
+        ],
+      ),
+    );
+  }
+
+  Widget _sw(String label, bool value, ValueSetter<bool> set) => SwitchListTile(
+        contentPadding: EdgeInsets.zero, dense: true,
+        title: Text(label, style: const TextStyle(fontSize: 14)),
+        value: value,
+        onChanged: (v) async { setState(() => set(v)); await _push(); },
+      );
+}
+```
+
+### `lib/features/fasting/ui/fasting_dashboard_page.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../fasting_controller.dart';
+import '../logic/fasting_coach.dart';
+import '../models/fasting_phase.dart';
+import '../models/fasting_protocol.dart';
+import '../models/fasting_session.dart';
+import '../models/fasting_stats.dart';
+import 'widgets/day_window_bar.dart';
+import 'widgets/fasting_ring.dart';
+import 'widgets/fasting_settings_sheet.dart';
+import 'widgets/keto_recipe_strip.dart';
+import 'widgets/protocol_picker_sheet.dart';
+
+class FastingDashboardPage extends StatefulWidget {
+  const FastingDashboardPage({super.key});
+  @override
+  State<FastingDashboardPage> createState() => _FastingDashboardPageState();
+}
+
+class _FastingDashboardPageState extends State<FastingDashboardPage> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeShowSafetyGate());
+  }
+
+  Future<void> _maybeShowSafetyGate() async {
+    final c = context.read<FastingController>();
+    if (c.settings.safetyAcknowledged || !mounted) return;
+    final ok = await showDialog<bool>(
+      context: context, barrierDismissible: false,
+      builder: (_) => AlertDialog(
+        title: const Text('Sebelum kita mula'),
+        content: const SingleChildScrollView(
+          child: Text(
+            'Intermittent fasting sesuai untuk ramai orang dewasa yang sihat, '
+            'tetapi TIDAK disyorkan jika anda hamil/menyusu, bawah 18 tahun, '
+            'mengambil insulin atau ubat diabetes, ada sejarah gangguan pemakanan, '
+            'BMI bawah 18.5, atau penyakit buah pinggang/hati.\n\n'
+            'Jika ada mana-mana di atas, sila dapatkan nasihat doktor dahulu. '
+            'Angka fasa metabolik dalam app ini adalah anggaran pendidikan.\n\n'
+            'Hentikan puasa jika pening teruk, berdebar, keliru atau pengsan.',
+            style: TextStyle(height: 1.45),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Saya ada risiko — keluar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Saya faham, teruskan'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await c.updateSettings(c.settings.copyWith(safetyAcknowledged: true));
+    }
+  }
+
+  String _hms(Duration d) {
+    final h = d.inHours.toString().padLeft(2, '0');
+    final m = (d.inMinutes % 60).toString().padLeft(2, '0');
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
+
+  String _hhmm(DateTime? d) => d == null
+      ? '--:--'
+      : '${d.toLocal().hour.toString().padLeft(2, '0')}:${d.toLocal().minute.toString().padLeft(2, '0')}';
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.watch<FastingController>();
+    if (c.isLoading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final snap = c.snapshot;
+    final p = c.protocol;
+    final nowLocal = c.now.toLocal();
+
+    final ringColor = snap.isFasting
+        ? snap.phase.color
+        : snap.isEating
+            ? const Color(0xFF26A69A)
+            : Theme.of(context).colorScheme.primary;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Puasa Berkala'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.tune),
+            onPressed: () => FastingSettingsSheet.show(context),
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: c.rescheduleNotifications,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+          children: [
+            if (c.settings.hasRisk) _riskBanner(context),
+
+            // ── Kad utama: ring + pemasa ──
+            _Card(
+              child: Column(children: [
+                _ProtocolChip(protocol: p, onTap: () async {
+                  final chosen = await ProtocolPickerSheet.show(context);
+                  if (chosen != null) {
+                    await c.updateSettings(c.settings.copyWith(
+                      protocolId: chosen.id,
+                      dailyStartMinute: chosen.defaultStartMinute,
+                    ));
+                  }
+                }),
+                const SizedBox(height: 16),
+                FastingRing(
+                  progress: snap.isEating ? snap.eatingProgress : snap.progress,
+                  color: ringColor,
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    Text(
+                      snap.isFasting ? 'SEDANG BERPUASA'
+                          : snap.isEating ? 'TINGKAP MAKAN' : 'SEDIA UNTUK MULA',
+                      style: TextStyle(
+                        fontSize: 11, letterSpacing: 1.4,
+                        fontWeight: FontWeight.w700, color: ringColor),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      snap.isFasting ? _hms(snap.remaining)
+                          : snap.isEating ? _hms(snap.eatingRemaining)
+                          : p.ratio,
+                      style: const TextStyle(
+                        fontSize: 40, fontWeight: FontWeight.w700,
+                        fontFeatures: [FontFeature.tabularFigures()]),
+                    ),
+                    Text(
+                      snap.isFasting ? 'lagi sebelum buka puasa'
+                          : snap.isEating ? 'lagi sebelum tingkap tutup'
+                          : '${p.fastHours.round()} jam puasa · ${p.eatHours.round()} jam makan',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    if (snap.isFasting) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: snap.phase.color.withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text('${snap.phase.emoji} ${snap.phase.title}',
+                            style: TextStyle(fontSize: 12, color: snap.phase.color,
+                                fontWeight: FontWeight.w600)),
+                      ),
+                      Text('${snap.hoursFasted.toStringAsFixed(1)} jam berpuasa',
+                          style: Theme.of(context).textTheme.labelSmall),
+                    ],
+                  ]),
+                ),
+                const SizedBox(height: 16),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  _MiniStat(label: 'Mula', value: _hhmm(snap.session?.startAt)),
+                  _MiniStat(
+                    label: snap.isEating ? 'Tutup' : 'Buka puasa',
+                    value: _hhmm(snap.isEating ? snap.eatingEnd : snap.session?.plannedEndAt),
+                  ),
+                  _MiniStat(label: 'Streak', value: '${c.stats.currentStreak} 🔥'),
+                ]),
+                const SizedBox(height: 16),
+                _actions(context, c),
+                if (c.lastError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(c.lastError!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                      textAlign: TextAlign.center),
+                ],
+              ]),
+            ),
+
+            // ── Garis masa 24 jam ──
+            _Card(
+              title: 'Garis masa hari ini',
+              child: Column(children: [
+                DayWindowBar(
+                  fastStartMinute: c.settings.dailyStartMinute,
+                  eatMinutes: p.eatMinutes,
+                  nowMinute: nowLocal.hour * 60 + nowLocal.minute,
+                ),
+                const SizedBox(height: 10),
+                Row(children: [
+                  _legend(const Color(0xFF26A69A), 'Makan ${p.eatHours.round()}j'),
+                  const SizedBox(width: 14),
+                  _legend(const Color(0xFF5C6BC0), 'Puasa ${p.fastHours.round()}j'),
+                ]),
+              ]),
+            ),
+
+            // ── Coach ──
+            if (c.advice != null) _coachCard(context, c, c.advice!),
+
+            // ── Hidrasi (semasa puasa) ──
+            if (snap.isFasting) _hydrationCard(context, c),
+
+            // ── Statistik ──
+            _statsCard(context, c.stats),
+
+            // ── Fasa metabolik ──
+            _phaseCard(context, snap.hoursFasted, snap.isFasting),
+
+            // ── Resepi keto mengikut konteks ──
+            KetoRecipeStrip(
+              isEating: snap.isEating,
+              windowLeft: snap.eatingRemaining,
+              fastHours: snap.isFasting ? snap.hoursFasted : 0,
+            ),
+
+            // ── Sejarah ──
+            _historyCard(context, c),
+
+            const SizedBox(height: 12),
+            const Text(
+              'Maklumat dalam modul ini bersifat pendidikan dan bukan nasihat perubatan. '
+              'Berhenti dan dapatkan bantuan jika anda merasa tidak sihat semasa berpuasa.',
+              style: TextStyle(fontSize: 11, color: Colors.grey, height: 1.4),
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ───────── butang aksi ─────────
+  Widget _actions(BuildContext context, FastingController c) {
+    final snap = c.snapshot;
+    if (snap.isFasting) {
+      return Column(children: [
+        Row(children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              icon: const Icon(Icons.edit_calendar, size: 18),
+              label: const Text('Betulkan mula'),
+              onPressed: () => _correctStart(context, c),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: FilledButton.tonalIcon(
+              icon: const Icon(Icons.stop_circle_outlined, size: 18),
+              label: const Text('Tamatkan'),
+              onPressed: () => _confirmEnd(context, c),
+            ),
+          ),
+        ]),
+        if (c.settings.allowAdvanced && snap.hoursFasted >= 12)
+          TextButton.icon(
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text('Sambung 1 jam'),
+            onPressed: () => c.extendFast(const Duration(hours: 1)),
+          ),
+      ]);
+    }
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton.icon(
+        icon: const Icon(Icons.play_arrow_rounded),
+        label: Text(snap.isEating ? 'Mula puasa sekarang' : 'Mula puasa ${c.protocol.ratio}'),
+        style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 16)),
+        onPressed: () async {
+          final ok = await c.startFast();
+          if (!ok && context.mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(c.lastError ?? 'Tidak dapat dimulakan')));
+          }
+        },
+      ),
+    );
+  }
+
+  Future<void> _correctStart(BuildContext context, FastingController c) async {
+    final s = c.active!;
+    final l = s.startAt.toLocal();
+    final d = await showDatePicker(
+      context: context, initialDate: l,
+      firstDate: DateTime.now().subtract(const Duration(days: 2)),
+      lastDate: DateTime.now(),
+    );
+    if (d == null || !context.mounted) return;
+    final t = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(l));
+    if (t == null) return;
+    await c.correctStart(DateTime(d.year, d.month, d.day, t.hour, t.minute));
+  }
+
+  Future<void> _confirmEnd(BuildContext context, FastingController c) async {
+    final snap = c.snapshot;
+    int rating = 3;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => StatefulBuilder(builder: (ctx, set) => AlertDialog(
+        title: const Text('Tamatkan puasa lebih awal?'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text('Anda baru berpuasa ${snap.hoursFasted.toStringAsFixed(1)} jam daripada '
+              '${(c.active!.targetMinutes / 60).toStringAsFixed(0)} jam. '
+              'Sesi ini akan direkod sebagai belum selesai.'),
+          const SizedBox(height: 14),
+          const Text('Bagaimana rasa anda?', style: TextStyle(fontSize: 13)),
+          Slider(value: rating.toDouble(), min: 1, max: 5, divisions: 4,
+              label: '$rating', onChanged: (v) => set(() => rating = v.round())),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Tamatkan')),
+        ],
+      )),
+    );
+    if (ok == true) await c.endFast(rating: rating);
+  }
+
+  // ───────── kad-kad ─────────
+  Widget _riskBanner(BuildContext context) => Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+            color: Colors.red.withOpacity(0.08), borderRadius: BorderRadius.circular(12)),
+        child: const Row(children: [
+          Icon(Icons.health_and_safety_outlined, color: Colors.red),
+          SizedBox(width: 10),
+          Expanded(child: Text(
+            'Anda menandakan faktor risiko. Protokol lanjutan dikunci. '
+            'Sila berbincang dengan doktor sebelum berpuasa.',
+            style: TextStyle(fontSize: 12, height: 1.4))),
+        ]),
+      );
+
+  Widget _coachCard(BuildContext context, FastingController c, CoachAdvice a) {
+    final color = switch (a.tone) {
+      CoachTone.celebrate => Colors.green,
+      CoachTone.encourage => Colors.orange,
+      CoachTone.warn => Colors.red,
+      CoachTone.info => Theme.of(context).colorScheme.primary,
+    };
+    return _Card(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(Icons.tips_and_updates_outlined, color: color, size: 20),
+          const SizedBox(width: 8),
+          Expanded(child: Text(a.title,
+              style: TextStyle(fontWeight: FontWeight.w700, color: color))),
+        ]),
+        const SizedBox(height: 8),
+        Text(a.body, style: const TextStyle(fontSize: 13, height: 1.45)),
+        if (a.suggestedProtocolId != null)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () {
+                final p = FastingProtocol.resolve(a.suggestedProtocolId!);
+                c.updateSettings(c.settings.copyWith(
+                  protocolId: p.id, dailyStartMinute: p.defaultStartMinute));
+              },
+              child: Text(a.ctaLabel ?? 'Guna cadangan'),
+            ),
+          ),
+      ]),
+    );
+  }
+
+  Widget _hydrationCard(BuildContext context, FastingController c) {
+    final target = c.settings.waterTargetCups;
+    return _Card(
+      title: 'Hidrasi & elektrolit',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(
+            child: LinearProgressIndicator(
+              value: (c.waterCups / target).clamp(0.0, 1.0).toDouble(),
+              minHeight: 10, borderRadius: BorderRadius.circular(8)),
+          ),
+          const SizedBox(width: 10),
+          Text('${c.waterCups}/$target cawan'),
+        ]),
+        const SizedBox(height: 10),
+        Row(children: [
+          FilledButton.tonal(
+            onPressed: () => c.setWater(c.waterCups + 1),
+            child: const Text('+1 cawan 💧'),
+          ),
+          const SizedBox(width: 8),
+          TextButton(onPressed: () => c.setWater(c.waterCups - 1), child: const Text('−1')),
+        ]),
+        const Text('Puasa ≥18 jam: tambah elektrolit tanpa gula (natrium/potassium/magnesium).',
+            style: TextStyle(fontSize: 11, color: Colors.grey)),
+      ]),
+    );
+  }
+
+  Widget _statsCard(BuildContext context, FastingStats s) {
+    final maxMin = s.last7Days.fold<int>(1, (a, d) => d.minutes > a ? d.minutes : a);
+    return _Card(
+      title: 'Statistik anda',
+      child: Column(children: [
+        Row(children: [
+          _StatBox(v: '${s.currentStreak}', l: 'Streak semasa'),
+          _StatBox(v: '${s.bestStreak}', l: 'Streak terbaik'),
+          _StatBox(v: s.totalHours.toStringAsFixed(0), l: 'Jumlah jam'),
+          _StatBox(v: '${(s.completionRate * 100).round()}%', l: 'Kadar siap'),
+        ]),
+        const SizedBox(height: 16),
+        SizedBox(
+          height: 90,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              for (final d in s.last7Days)
+                Expanded(
+                  child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
+                    Text(d.minutes == 0 ? '' : '${(d.minutes / 60).toStringAsFixed(0)}j',
+                        style: const TextStyle(fontSize: 9, color: Colors.grey)),
+                    const SizedBox(height: 2),
+                    Container(
+                      height: (60 * (d.minutes / maxMin)).clamp(3, 60).toDouble(),
+                      margin: const EdgeInsets.symmetric(horizontal: 5),
+                      decoration: BoxDecoration(
+                        color: d.minutes == 0
+                            ? Colors.grey.shade300
+                            : Theme.of(context).colorScheme.primary,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(d.label, style: const TextStyle(fontSize: 10)),
+                  ]),
+                ),
+            ],
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _phaseCard(BuildContext context, double hours, bool fasting) {
+    final activeIdx = fasting ? FastingPhase.indexAt(hours) : -1;
+    return _Card(
+      title: 'Apa yang berlaku dalam badan (anggaran)',
+      child: Column(children: [
+        for (var i = 0; i < FastingPhase.all.length; i++)
+          ListTile(
+            dense: true, contentPadding: EdgeInsets.zero,
+            leading: CircleAvatar(
+              radius: 16,
+              backgroundColor: FastingPhase.all[i].color
+                  .withOpacity(i == activeIdx ? 1 : 0.18),
+              child: Text(FastingPhase.all[i].emoji, style: const TextStyle(fontSize: 14)),
+            ),
+            title: Text(
+              '${FastingPhase.all[i].fromHour.round()}–'
+              '${FastingPhase.all[i].toHour.isFinite ? FastingPhase.all[i].toHour.round() : "+"} jam · '
+              '${FastingPhase.all[i].title}',
+              style: TextStyle(fontSize: 13,
+                  fontWeight: i == activeIdx ? FontWeight.bold : FontWeight.w500),
+            ),
+            subtitle: Text(FastingPhase.all[i].detail,
+                style: const TextStyle(fontSize: 11.5, height: 1.35)),
+          ),
+      ]),
+    );
+  }
+
+  Widget _historyCard(BuildContext context, FastingController c) {
+    final items = c.history.take(7).toList();
+    if (items.isEmpty) return const SizedBox.shrink();
+    return _Card(
+      title: 'Sejarah terkini',
+      child: Column(children: [
+        for (final s in items) _HistoryTile(session: s),
+      ]),
+    );
+  }
+
+  Widget _legend(Color c, String t) => Row(children: [
+        Container(width: 10, height: 10, decoration: BoxDecoration(color: c, shape: BoxShape.circle)),
+        const SizedBox(width: 5),
+        Text(t, style: const TextStyle(fontSize: 11)),
+      ]);
+}
+
+class _HistoryTile extends StatelessWidget {
+  const _HistoryTile({required this.session});
+  final FastingSession session;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = session.startAt.toLocal();
+    final h = session.elapsedMinutes(session.effectiveEnd) / 60.0;
+    return ListTile(
+      dense: true, contentPadding: EdgeInsets.zero,
+      leading: Icon(session.completed ? Icons.check_circle : Icons.remove_circle_outline,
+          color: session.completed ? Colors.green : Colors.orange, size: 20),
+      title: Text('${l.day}/${l.month} · ${h.toStringAsFixed(1)} jam',
+          style: const TextStyle(fontSize: 13)),
+      subtitle: Text(session.protocolName, style: const TextStyle(fontSize: 11)),
+      trailing: session.rating == null ? null : Text('😊 ${session.rating}/5',
+          style: const TextStyle(fontSize: 11)),
+    );
+  }
+}
+
+class _Card extends StatelessWidget {
+  const _Card({required this.child, this.title});
+  final Widget child;
+  final String? title;
+  @override
+  Widget build(BuildContext context) => Card(
+        margin: const EdgeInsets.only(bottom: 14),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            if (title != null) ...[
+              Text(title!, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+              const SizedBox(height: 12),
+            ],
+            child,
+          ]),
+        ),
+      );
+}
+
+class _ProtocolChip extends StatelessWidget {
+  const _ProtocolChip({required this.protocol, required this.onTap});
+  final FastingProtocol protocol;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(20),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.primaryContainer,
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.timer_outlined, size: 16),
+            const SizedBox(width: 6),
+            Text(protocol.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+            const Icon(Icons.expand_more, size: 18),
+          ]),
+        ),
+      );
+}
+
+class _MiniStat extends StatelessWidget {
+  const _MiniStat({required this.label, required this.value});
+  final String label, value;
+  @override
+  Widget build(BuildContext context) => Column(children: [
+        Text(value, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+        Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+      ]);
+}
+
+class _StatBox extends StatelessWidget {
+  const _StatBox({required this.v, required this.l});
+  final String v, l;
+  @override
+  Widget build(BuildContext context) => Expanded(
+        child: Column(children: [
+          Text(v, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+          Text(l, textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 10.5, color: Colors.grey)),
+        ]),
+      );
+}
+```
+
+---
+
+## 8. Resepi Keto (pelbagai, citarasa Malaysia)
+
+### `lib/features/recipes/models/recipe.dart`
+
+```dart
+import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
+
+enum DietTag { keto, lowCarb, highProtein, vegetarian, dairyFree, budget, mealPrep, spicy, drink, snack, malaysian, breakFast, fastingSafe }
+enum MealSlot { breakfast, lunch, dinner, snack, drink }
+
+/// Model resepi. Jika app anda sudah ada model Recipe, KEKALKAN model anda dan
+/// tambah medan: tags, fiberG, netCarbsG, breaksFast, slot — atau guna adapter di bawah.
+@immutable
+class Recipe {
+  const Recipe({
+    required this.id,
+    required this.name,
+    required this.description,
+    required this.ingredients,
+    required this.steps,
+    required this.calories,   // per hidangan
+    required this.proteinG,
+    required this.fatG,
+    required this.carbsG,     // karbo jumlah
+    this.fiberG = 0,
+    this.servings = 1,
+    this.prepMinutes = 10,
+    this.cookMinutes = 15,
+    this.tags = const {DietTag.keto},
+    this.slot = MealSlot.lunch,
+    this.imageUrl,
+    this.breaksFast = true,   // false = boleh diambil semasa puasa (0 kalori)
+    this.costLevel = 2,       // 1 murah … 3 premium
+  });
+
+  final String id, name, description;
+  final List<String> ingredients, steps;
+  final double calories, proteinG, fatG, carbsG, fiberG;
+  final int servings, prepMinutes, cookMinutes, costLevel;
+  final Set<DietTag> tags;
+  final MealSlot slot;
+  final String? imageUrl;
+  final bool breaksFast;
+
+  double get netCarbsG => math.max(0, carbsG - fiberG);
+  double get fatKcalPct => calories <= 0 ? 0 : (fatG * 9) / calories;
+  double get proteinPer100Kcal => calories <= 0 ? 0 : proteinG / calories * 100;
+  int get totalMinutes => prepMinutes + cookMinutes;
+  bool get isKeto => tags.contains(DietTag.keto) && netCarbsG <= 12;
+
+  Map<String, dynamic> toJson() => {
+        'id': id, 'name': name, 'description': description,
+        'ingredients': ingredients, 'steps': steps,
+        'servings': servings, 'prepMinutes': prepMinutes, 'cookMinutes': cookMinutes,
+        'nutritionPerServing': {
+          'calories': calories, 'proteinG': proteinG, 'fatG': fatG,
+          'carbsG': carbsG, 'fiberG': fiberG, 'netCarbsG': netCarbsG,
+        },
+        'tags': tags.map((t) => t.name).toList(),
+        'slot': slot.name, 'imageUrl': imageUrl,
+        'breaksFast': breaksFast, 'costLevel': costLevel,
+      };
+}
+```
+
+### `lib/features/recipes/data/keto_recipe_pack.dart`
+
+```dart
+import '../models/recipe.dart';
+
+/// 16 resepi keto — campuran masakan Malaysia & barat, sarapan→snek→minuman.
+/// Nilai makro adalah ANGGARAN per hidangan; kira semula mengikut jenama bahan anda.
+class KetoRecipePack {
+  const KetoRecipePack._();
+
+  static const String packVersion = 'keto-my-1.0.0';
+
+  static const List<Recipe> recipes = [
+    // ───────── SARAPAN ─────────
+    Recipe(
+      id: 'keto_nasi_lemak_cauli',
+      name: 'Nasi Lemak Keto (nasi bunga kubis)',
+      description: 'Nasi lemak klasik tanpa nasi & tanpa gula — sambal tumis guna pemanis stevia.',
+      slot: MealSlot.breakfast, prepMinutes: 12, cookMinutes: 15, costLevel: 2,
+      calories: 420, proteinG: 22, fatG: 34, carbsG: 9, fiberG: 4,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.spicy, DietTag.breakFast},
+      ingredients: [
+        '200 g bunga kubis (parut halus)', '60 ml santan pekat', '1 daun pandan',
+        '1 cm halia (ketuk)', '1 biji telur rebus', '15 g ikan bilis (goreng garing)',
+        '15 g kacang almond (goreng)', '½ timun (hiris)',
+        '2 sdm sambal keto (cili kisar + bawang + stevia + garam)', '1 sdm minyak kelapa',
+      ],
+      steps: [
+        'Tumis sambal keto dengan minyak kelapa hingga pecah minyak; perasakan garam + stevia.',
+        'Kukus/panaskan bunga kubis parut 3 minit sahaja supaya tidak berair.',
+        'Masak santan + pandan + halia hingga naik bau, tuang ke atas bunga kubis, gaul.',
+        'Hidang dengan telur rebus, ikan bilis, almond, timun dan sambal.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_telur_dadar_padang',
+      name: 'Telur Dadar Padang',
+      description: 'Dadar tebal berempah dengan bawang, cili dan daun kunyit.',
+      slot: MealSlot.breakfast, prepMinutes: 5, cookMinutes: 8, costLevel: 1,
+      calories: 320, proteinG: 20, fatG: 26, carbsG: 4, fiberG: 1,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.budget, DietTag.vegetarian, DietTag.breakFast},
+      ingredients: [
+        '3 biji telur', '2 sdm kelapa parut kering (sangai)', '1 bawang kecil (cincang)',
+        '1 cili merah (hiris)', '1 daun kunyit (hiris halus)', '½ sdt serbuk kari',
+        'Garam & lada', '1 sdm minyak kelapa / ghee',
+      ],
+      steps: [
+        'Pukul telur dengan semua bahan kecuali minyak.',
+        'Panaskan minyak, tuang adunan, kecilkan api, tutup 4 minit.',
+        'Balik dan masak 2 minit hingga keemasan.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_chia_santan_pandan',
+      name: 'Bubur Chia Santan Pandan',
+      description: 'Sarapan sediakan malam sebelum (overnight) — sesuai untuk tingkap makan pendek.',
+      slot: MealSlot.breakfast, prepMinutes: 5, cookMinutes: 0, costLevel: 2,
+      calories: 280, proteinG: 8, fatG: 24, carbsG: 10, fiberG: 8,
+      tags: {DietTag.keto, DietTag.vegetarian, DietTag.mealPrep, DietTag.breakFast},
+      ingredients: [
+        '3 sdm biji chia (30 g)', '120 ml santan tanpa gula', '60 ml air',
+        '1 daun pandan (simpul)', 'Stevia/eritritol secukup rasa',
+        '10 g kelapa panggang', 'Sedikit ekstrak vanila',
+      ],
+      steps: [
+        'Campur semua bahan, kacau rata, simpan dalam peti ≥6 jam.',
+        'Kacau semula sebelum hidang; tabur kelapa panggang.',
+      ],
+    ),
+
+    // ───────── MAKAN TENGAHARI / MALAM ─────────
+    Recipe(
+      id: 'keto_rendang_daging',
+      name: 'Rendang Daging Keto',
+      description: 'Rendang tok tanpa gula melaka & tanpa kentang — kerisik kelapa代替 karbo.',
+      slot: MealSlot.dinner, prepMinutes: 20, cookMinutes: 90, servings: 4, costLevel: 3,
+      calories: 380, proteinG: 30, fatG: 27, carbsG: 6, fiberG: 2,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.mealPrep, DietTag.spicy},
+      ingredients: [
+        '600 g daging batang pinang (potong kiub)', '200 ml santan pekat',
+        '4 sdm kerisik (kelapa sangai tumbuk)', '8 cili kering + 3 bawang merah + 3 bawang putih (kisar)',
+        '2 serai (ketuk)', '1 cm lengkuas + 1 cm kunyit (kisar)',
+        '2 daun limau purut', '1 sdt ketumbar serbuk', 'Garam & stevia secukup rasa',
+      ],
+      steps: [
+        'Tumis bahan kisar hingga wangi, masuk serai & lengkuas.',
+        'Masukkan daging, gaul hingga bersalut, tuang santan.',
+        'Reneh api kecil 60–75 minit hingga kering; masuk kerisik & daun limau.',
+        'Perasakan garam + sedikit stevia代替 gula melaka. Sesuai meal-prep 4 hidangan.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_ayam_masak_lemak',
+      name: 'Ayam Masak Lemak Cili Api',
+      description: 'Kuning berapi tanpa kentang/ubi — guna bunga kubis sebagai pengisi.',
+      slot: MealSlot.lunch, prepMinutes: 12, cookMinutes: 25, servings: 3, costLevel: 2,
+      calories: 350, proteinG: 28, fatG: 25, carbsG: 5, fiberG: 1,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.spicy},
+      ingredients: [
+        '500 g ayam (potong kecil)', '150 ml santan', '10 cili api (kisar)',
+        '1 cm kunyit hidup', '1 serai (ketuk)', '1 keping asam gelugor',
+        '100 g bunga kubis (potong)', 'Garam secukup rasa',
+      ],
+      steps: [
+        'Didihkan santan dengan cili kisar, kunyit dan serai.',
+        'Masukkan ayam, reneh 15 minit.',
+        'Tambah bunga kubis + asam gelugor, masak 5 minit. Perasakan garam.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_ikan_bakar_berlada',
+      name: 'Ikan Bakar Berlada + Ulam',
+      description: 'Ikan kembung bakar dengan sambal berlada dan ulam-ulaman.',
+      slot: MealSlot.dinner, prepMinutes: 12, cookMinutes: 15, costLevel: 1,
+      calories: 300, proteinG: 32, fatG: 17, carbsG: 6, fiberG: 3,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.budget, DietTag.dairyFree},
+      ingredients: [
+        '2 ekor ikan kembung/selar', '1 sdt kunyit serbuk + garam',
+        '6 cili merah + 3 bawang merah (tumbuk kasar)', '1 sdm air asam jawa (tanpa gula)',
+        '1 sdm minyak kelapa', 'Ulam: timun, kacang panjang, daun selom',
+      ],
+      steps: [
+        'Lumut ikan dengan kunyit + garam, bakar/air-fry 12 minit 200°C.',
+        'Tumis cili tumbuk hingga wangi, masuk air asam jawa & garam.',
+        'Tuang sambal ke atas ikan. Hidang bersama ulam.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_sambal_udang_petai',
+      name: 'Sambal Udang Petai Keto',
+      description: 'Sambal tumis tanpa gula; petai terhad 20 g untuk kekal net carb rendah.',
+      slot: MealSlot.lunch, prepMinutes: 10, cookMinutes: 12, servings: 2, costLevel: 2,
+      calories: 260, proteinG: 26, fatG: 15, carbsG: 8, fiberG: 3,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.spicy},
+      ingredients: [
+        '300 g udang (buang kulit)', '20 g petai (asingkan)', '8 cili kering (kisar)',
+        '3 bawang merah + 2 bawang putih (kisar)', '1 sdm air asam jawa',
+        '2 sdm minyak kelapa', 'Stevia + garam secukup rasa',
+      ],
+      steps: [
+        'Tumis bahan kisar hingga pecah minyak (±6 minit).',
+        'Masuk udang, masak 3 minit hingga bertukar warna.',
+        'Tambah petai + air asam, perasakan stevia & garam. Jangan masak udang terlalu lama.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_sup_tulang',
+      name: 'Sup Tulang Keto',
+      description: 'Sup berempah dengan kuah berminyak — hidang bersama sawi & telur.',
+      slot: MealSlot.dinner, prepMinutes: 10, cookMinutes: 60, servings: 3, costLevel: 2,
+      calories: 290, proteinG: 24, fatG: 20, carbsG: 4, fiberG: 1,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.mealPrep},
+      ingredients: [
+        '700 g tulang daging/lembu', '1 paket rempah sup (tanpa gula)', '1 bawang besar (hiris)',
+        '3 bawang putih + 2 cm halia (ketuk)', '1 batang seleri', '100 g sawi',
+        '1 sdm minyak sapi/ghee', 'Garam, lada & daun bawang',
+      ],
+      steps: [
+        'Tumis bawang, halia, bawang putih dengan ghee hingga wangi.',
+        'Masuk rempah sup + tulang + 1.2 L air; reneh 45–60 minit, buang buih.',
+        'Masukkan seleri & sawi 3 minit terakhir. Perasakan garam & lada.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_ayam_goreng_berempah',
+      name: 'Ayam Goreng Berempah (salut almond)',
+      description: 'Garing seperti ayam goreng berempah tetapi tanpa tepung beras/gandum.',
+      slot: MealSlot.lunch, prepMinutes: 15, cookMinutes: 15, servings: 3, costLevel: 2,
+      calories: 430, proteinG: 30, fatG: 32, carbsG: 6, fiberG: 3,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.spicy},
+      ingredients: [
+        '600 g ayam (peha/dada)', '40 g tepung almond', '20 g kelapa parut kering',
+        '1 sdm serbuk kari + 1 sdt ketumbar + ½ sdt jintan', '2 serai (hiris halus)',
+        '1 bawang putih + 1 cm halia (kisar)', '1 telur', 'Minyak kelapa untuk goreng',
+      ],
+      steps: [
+        'Perap ayam dengan rempah, halia bawang & telur ≥30 minit.',
+        'Gaul tepung almond + kelapa + serai; salut ayam.',
+        'Goreng api sederhana 6–7 minit setiap sisi atau air-fry 200°C 18 minit.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_kari_kepala_ikan',
+      name: 'Kari Kepala Ikan Keto',
+      description: 'Kari pekat tanpa tepung; bendi & tomato terhad untuk kawal karbo.',
+      slot: MealSlot.dinner, prepMinutes: 15, cookMinutes: 30, servings: 3, costLevel: 3,
+      calories: 340, proteinG: 30, fatG: 22, carbsG: 7, fiberG: 2,
+      tags: {DietTag.keto, DietTag.malaysian, DietTag.highProtein, DietTag.spicy},
+      ingredients: [
+        '1 kepala ikan merah (bersih)', '150 ml santan', '2 sdm rempah kari ikan (tanpa gula)',
+        '1 halba campur', '2 daun kari', '4 bendi', '1 tomato (potong 4)',
+        '1 sdm air asam jawa', 'Garam secukup rasa',
+      ],
+      steps: [
+        'Tumis halba + daun kari, masuk rempah kari dengan sedikit air hingga pecah minyak.',
+        'Tuang santan + 200 ml air, didihkan.',
+        'Masukkan kepala ikan, reneh 12 minit; tambah bendi, tomato & asam jawa 4 minit.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_salmon_butter_garlic',
+      name: 'Salmon Mentega Bawang Putih + Asparagus',
+      description: 'Omega-3 tinggi, sedia dalam 15 minit — sesuai buka puasa ringkas.',
+      slot: MealSlot.dinner, prepMinutes: 5, cookMinutes: 12, costLevel: 3,
+      calories: 450, proteinG: 34, fatG: 33, carbsG: 6, fiberG: 3,
+      tags: {DietTag.keto, DietTag.highProtein, DietTag.breakFast},
+      ingredients: [
+        '180 g fillet salmon', '20 g mentega', '3 bawang putih (cincang)',
+        '120 g asparagus', '1 sdm jus lemon', 'Lada hitam, garam & pasli',
+      ],
+      steps: [
+        'Perasakan salmon dengan garam & lada; pan-sear kulit bawah 4 minit.',
+        'Balik, masuk mentega + bawang putih, sendeng-sendeng kuah 3 minit.',
+        'Sauté asparagus dalam kuah sama 3 minit; habis dengan jus lemon.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_salad_ayam_alpukat',
+      name: 'Salad Ayam Alpukat Lime',
+      description: 'Hidangan sejuk meal-prep; lemak baik + protein tinggi.',
+      slot: MealSlot.lunch, prepMinutes: 12, cookMinutes: 0, costLevel: 2,
+      calories: 390, proteinG: 30, fatG: 28, carbsG: 8, fiberG: 5,
+      tags: {DietTag.keto, DietTag.highProtein, DietTag.mealPrep, DietTag.dairyFree, DietTag.breakFast},
+      ingredients: [
+        '150 g dada ayam bakar (hiris)', '1 alpukat sederhana', '60 g salad campur',
+        '½ timun', '10 g biji labu', '1 sdm minyak zaitun', '1 sdm jus limau nipis',
+        'Garam, lada & daun ketumbar',
+      ],
+      steps: [
+        'Potong alpukat & timun, gaul dengan salad.',
+        'Whisk minyak zaitun + limau + garam sebagai dressing.',
+        'Susun ayam di atas, tabur biji labu & ketumbar.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_sup_ayam_halia',
+      name: 'Sup Ayam Halia (pembuka puasa lembut)',
+      description: 'Ringan pada perut — pilihan terbaik untuk buka puasa selepas ≥18 jam.',
+      slot: MealSlot.dinner, prepMinutes: 8, cookMinutes: 20, servings: 2, costLevel: 1,
+      calories: 220, proteinG: 26, fatG: 11, carbsG: 4, fiberG: 1,
+      tags: {DietTag.keto, DietTag.highProtein, DietTag.budget, DietTag.breakFast, DietTag.dairyFree},
+      ingredients: [
+        '300 g ayam (potong kecil)', '3 cm halia (hiris)', '2 bawang putih (ketuk)',
+        '80 g bayam', '1 batang daun bawang', '700 ml air', 'Garam & lada putih',
+      ],
+      steps: [
+        'Didihkan air dengan halia & bawang putih 5 minit.',
+        'Masuk ayam, reneh 12 minit, buang buih.',
+        'Masukkan bayam & daun bawang, perasakan. Hidang suam.',
+      ],
+    ),
+
+    // ───────── SNEK & MINUMAN ─────────
+    Recipe(
+      id: 'keto_kuih_kelapa_pandan',
+      name: 'Kuih Kelapa Pandan Keto',
+      description: 'Kuih tradisional versi tepung almond, tanpa gula & tepung beras.',
+      slot: MealSlot.snack, prepMinutes: 10, cookMinutes: 15, servings: 6, costLevel: 2,
+      calories: 150, proteinG: 5, fatG: 13, carbsG: 5, fiberG: 3,
+      tags: {DietTag.keto, DietTag.vegetarian, DietTag.snack, DietTag.malaysian},
+      ingredients: [
+        '100 g tepung almond', '40 g kelapa parut', '2 telur', '60 ml santan',
+        '40 g eritritol', '1 sdt pes pandan (tanpa gula)', '½ sdt baking powder', 'Secubit garam',
+      ],
+      steps: [
+        'Pukul telur + eritritol, masuk santan & pandan.',
+        'Gaul bahan kering, gabung hingga sebati.',
+        'Kukus dalam acuan kecil 15 minit. Sejukkan sebelum hidang.',
+      ],
+    ),
+    Recipe(
+      id: 'keto_kopi_lemak_mct',
+      name: 'Kopi Lemak MCT',
+      description: 'Kopi berlemak — HANYA dalam tingkap makan (ia memecahkan puasa).',
+      slot: MealSlot.drink, prepMinutes: 3, cookMinutes: 2, costLevel: 2,
+      calories: 190, proteinG: 1, fatG: 21, carbsG: 1, fiberG: 0,
+      tags: {DietTag.keto, DietTag.drink, DietTag.vegetarian},
+      ingredients: [
+        '240 ml kopi hitam panas', '1 sdm minyak MCT (atau minyak kelapa)',
+        '10 g mentega/ghee', 'Stevia pilihan', 'Secubit garam himalaya',
+      ],
+      steps: ['Blend semua bahan 20 detik hingga berbuih.', 'Minum dalam tingkap makan.'],
+    ),
+    Recipe(
+      id: 'fasting_elektrolit_zero',
+      name: 'Air Elektrolit Puasa (0 kcal)',
+      description: 'Tidak memecahkan puasa. Membantu elak pening & lemah semasa puasa panjang.',
+      slot: MealSlot.drink, prepMinutes: 2, cookMinutes: 0, costLevel: 1,
+      calories: 0, proteinG: 0, fatG: 0, carbsG: 0, fiberG: 0,
+      breaksFast: false,
+      tags: {DietTag.keto, DietTag.drink, DietTag.fastingSafe, DietTag.budget},
+      ingredients: [
+        '1 L air kosong', '¼ sdt garam himalaya/garam laut (±500 mg natrium)',
+        '¼ sdt potassium chloride "lite salt" (pilihan)',
+        '1 picit jus lemon (pilihan)', 'Magnesium glycinate 200 mg (tablet, berasingan — pilihan)',
+      ],
+      steps: [
+        'Larutkan garam dalam air, minum berperingkat sepanjang puasa.',
+        'Jika ada penyakit buah pinggang atau ubat darah tinggi, tanya doktor sebelum tambah potassium.',
+      ],
+    ),
+  ];
+
+  /// Idempoten: merge ke dalam senarai resepi sedia ada tanpa duplikasi.
+  static List<Recipe> mergeInto(List<Recipe> existing) {
+    final ids = existing.map((r) => r.id).toSet();
+    return [...existing, ...recipes.where((r) => !ids.contains(r.id))];
+  }
+
+  /// Untuk seed ke backend/CMS anda: POST /recipes/bulk
+  static List<Map<String, dynamic>> asJson() =>
+      recipes.map((r) => {...r.toJson(), 'packVersion': packVersion}).toList();
+}
+```
+
+### `lib/features/recipes/logic/keto_recipe_query.dart`
+
+```dart
+import '../models/recipe.dart';
+
+class KetoRecipeQuery {
+  const KetoRecipeQuery({
+    this.search = '', this.slot, this.tags = const {},
+    this.maxNetCarbs, this.maxCalories, this.maxMinutes, this.maxCost,
+  });
+  final String search;
+  final MealSlot? slot;
+  final Set<DietTag> tags;
+  final double? maxNetCarbs, maxCalories;
+  final int? maxMinutes, maxCost;
+}
+
+List<Recipe> filterKeto(List<Recipe> all, KetoRecipeQuery q) {
+  final out = all.where((r) {
+    if (!r.isKeto) return false;
+    if (q.slot != null && r.slot != q.slot) return false;
+    if (q.maxNetCarbs != null && r.netCarbsG > q.maxNetCarbs!) return false;
+    if (q.maxCalories != null && r.calories > q.maxCalories!) return false;
+    if (q.maxMinutes != null && r.totalMinutes > q.maxMinutes!) return false;
+    if (q.maxCost != null && r.costLevel > q.maxCost!) return false;
+    if (q.tags.isNotEmpty && !q.tags.every(r.tags.contains)) return false;
+    if (q.search.isNotEmpty) {
+      final s = q.search.toLowerCase();
+      if (!r.name.toLowerCase().contains(s) &&
+          !r.ingredients.any((i) => i.toLowerCase().contains(s))) return false;
+    }
+    return true;
+  }).toList();
+
+  // Padat protein dahulu, kemudian karbo terendah
+  out.sort((a, b) {
+    final p = b.proteinPer100Kcal.compareTo(a.proteinPer100Kcal);
+    return p != 0 ? p : a.netCarbsG.compareTo(b.netCarbsG);
+  });
+  return out;
+}
+
+/// Cadangan paling berkesan: resepi yang MUAT dalam baki kalori & karbo hari ini.
+List<Recipe> suggestForBudget({
+  required List<Recipe> all,
+  required double remainingCalories,
+  required double remainingNetCarbs,
+  required Duration windowLeft,
+}) {
+  final quick = windowLeft.inMinutes > 0 && windowLeft.inMinutes < 45;
+  final pool = filterKeto(all, KetoRecipeQuery(
+    maxCalories: remainingCalories <= 0 ? null : remainingCalories * 0.75,
+    maxNetCarbs: remainingNetCarbs <= 0 ? 3 : remainingNetCarbs,
+    maxMinutes: quick ? 15 : null,
+  ));
+  return pool.take(8).toList();
+}
+
+/// Buka puasa: ≤16j boleh terus hidangan utama; >16j mula dengan sup/kuah lembut.
+List<Recipe> breakFastSuggestions(List<Recipe> all, {required double fastHours}) {
+  final gentle = fastHours >= 16;
+  final pool = all.where((r) =>
+      r.isKeto &&
+      r.tags.contains(DietTag.breakFast) &&
+      (gentle ? r.netCarbsG <= 6 : true)).toList()
+    ..sort((a, b) => gentle
+        ? a.calories.compareTo(b.calories)
+        : b.proteinPer100Kcal.compareTo(a.proteinPer100Kcal));
+  return pool.take(6).toList();
+}
+
+/// Hanya item ini selamat semasa tingkap puasa.
+List<Recipe> fastingSafeItems(List<Recipe> all) =>
+    all.where((r) => !r.breaksFast).toList();
+```
+
+### `lib/features/fasting/ui/widgets/keto_recipe_strip.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../../recipes/data/keto_recipe_pack.dart';
+import '../../../recipes/logic/keto_recipe_query.dart';
+import '../../../recipes/models/recipe.dart';
+import '../../../recipes/ui/keto_recipes_page.dart';
+import '../../fasting_controller.dart';
+
+/// Strip resepi yang TUKAR mengikut keadaan puasa — inilah nilai tambah IF+Keto.
+///
+/// [budget] = baki kalori & karbo daripada modul kalori anda.
+/// Jika controller kalori sudah ada, hantar nilainya; jika belum, guna fallback.
+class KetoRecipeStrip extends StatelessWidget {
+  const KetoRecipeStrip({
+    super.key,
+    required this.isEating,
+    required this.windowLeft,
+    required this.fastHours,
+    this.remainingCalories,
+    this.remainingNetCarbs,
+  });
+
+  final bool isEating;
+  final Duration windowLeft;
+  final double fastHours;
+  final double? remainingCalories, remainingNetCarbs;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.watch<FastingController>();
+    if (!c.settings.ketoMode) return const SizedBox.shrink();
+
+    final all = KetoRecipePack.recipes;
+    late final List<Recipe> items;
+    late final String title, subtitle;
+
+    if (!isEating && fastHours > 0) {
+      items = fastingSafeItems(all);
+      title = 'Semasa puasa · tidak memecahkan puasa';
+      subtitle = 'Air kosong & elektrolit sahaja. Kopi lemak MCT tunggu tingkap makan.';
+    } else if (isEating) {
+      items = suggestForBudget(
+        all: all,
+        remainingCalories: remainingCalories ?? 700,
+        remainingNetCarbs: remainingNetCarbs ?? c.settings.netCarbLimitG,
+        windowLeft: windowLeft,
+      );
+      if (items.isEmpty) items = breakFastSuggestions(all, fastHours: fastHours);
+      title = windowLeft.inMinutes < 45
+          ? 'Tingkap hampir tutup · hidangan pantas'
+          : 'Muat dalam baki kalori & karbo anda';
+      subtitle = 'Protein dahulu, kemudian sayur & lemak baik. Elakkan buka puasa dengan gula.';
+    } else {
+      items = breakFastSuggestions(all, fastHours: 16);
+      title = 'Cadangan buka puasa (protein-first)';
+      subtitle = 'Sediakan lebih awal supaya tidak terpaksa membeli makanan tinggi karbo.';
+    }
+
+    if (items.isEmpty) return const SizedBox.shrink();
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 14),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Text('🥑 ', style: TextStyle(fontSize: 16)),
+            Expanded(child: Text(title,
+                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15))),
+            TextButton(
+              onPressed: () => Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const KetoRecipesPage())),
+              child: const Text('Semua'),
+            ),
+          ]),
+          Text(subtitle, style: const TextStyle(fontSize: 11.5, color: Colors.grey)),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 168,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: items.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (_, i) => _RecipeMiniCard(recipe: items[i]),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class _RecipeMiniCard extends StatelessWidget {
+  const _RecipeMiniCard({required this.recipe});
+  final Recipe recipe;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        onTap: () => Navigator.push(context,
+            MaterialPageRoute(builder: (_) => KetoRecipeDetailPage(recipe: recipe))),
+        borderRadius: BorderRadius.circular(14),
+        child: SizedBox(
+          width: 168,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Container(
+              height: 84,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                gradient: const LinearGradient(
+                  colors: [Color(0xFF80CBC4), Color(0xFF4DB6AC)]),
+              ),
+              child: Center(child: Text(_emoji(recipe), style: const TextStyle(fontSize: 32))),
+            ),
+            const SizedBox(height: 6),
+            Text(recipe.name, maxLines: 2, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 2),
+            Text('${recipe.calories.round()} kcal · P${recipe.proteinG.round()} '
+                'F${recipe.fatG.round()} · NC${recipe.netCarbsG.round()}g',
+                style: const TextStyle(fontSize: 10.5, color: Colors.grey)),
+            Text('⏱ ${recipe.totalMinutes} min',
+                style: const TextStyle(fontSize: 10.5, color: Colors.grey)),
+          ]),
+        ),
+      );
+
+  String _emoji(Recipe r) {
+    if (r.slot == MealSlot.drink) return r.breaksFast ? '☕' : '💧';
+    if (r.slot == MealSlot.snack) return '🍮';
+    if (r.name.toLowerCase().contains('ikan') || r.name.toLowerCase().contains('salmon')) return '🐟';
+    if (r.name.toLowerCase().contains('ayam')) return '🍗';
+    if (r.name.toLowerCase().contains('telur')) return '🍳';
+    if (r.name.toLowerCase().contains('salad')) return '🥗';
+    return '🍲';
+  }
+}
+```
+
+### `lib/features/recipes/ui/keto_recipes_page.dart`
+
+```dart
+import 'package:flutter/material.dart';
+
+import '../data/keto_recipe_pack.dart';
+import '../logic/keto_recipe_query.dart';
+import '../models/recipe.dart';
+
+class KetoRecipesPage extends StatefulWidget {
+  const KetoRecipesPage({super.key, this.allRecipes});
+  /// Hantar senarai penuh dari repo resepi sedia ada; fallback = pack keto sahaja.
+  final List<Recipe>? allRecipes;
+
+  @override
+  State<KetoRecipesPage> createState() => _KetoRecipesPageState();
+}
+
+class _KetoRecipesPageState extends State<KetoRecipesPage> {
+  String search = '';
+  MealSlot? slot;
+  bool quickOnly = false, budgetOnly = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final source = widget.allRecipes ?? KetoRecipePack.recipes;
+    final items = filterKeto(source, KetoRecipeQuery(
+      search: search, slot: slot,
+      maxMinutes: quickOnly ? 15 : null,
+      maxCost: budgetOnly ? 1 : null,
+      maxNetCarbs: 12,
+    ));
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Resepi Keto')),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: TextField(
+            decoration: InputDecoration(
+              hintText: 'Cari resepi atau bahan…',
+              prefixIcon: const Icon(Icons.search),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+              isDense: true,
+            ),
+            onChanged: (v) => setState(() => search = v),
+          ),
+        ),
+        SizedBox(
+          height: 48,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            children: [
+              _chip('Semua', slot == null, () => setState(() => slot = null)),
+              _chip('Sarapan', slot == MealSlot.breakfast, () => setState(() => slot = MealSlot.breakfast)),
+              _chip('Tengahari', slot == MealSlot.lunch, () => setState(() => slot = MealSlot.lunch)),
+              _chip('Malam', slot == MealSlot.dinner, () => setState(() => slot = MealSlot.dinner)),
+              _chip('Snek', slot == MealSlot.snack, () => setState(() => slot = MealSlot.snack)),
+              _chip('Minuman', slot == MealSlot.drink, () => setState(() => slot = MealSlot.drink)),
+              _chip('⏱ ≤15 min', quickOnly, () => setState(() => quickOnly = !quickOnly)),
+              _chip('💰 Murah', budgetOnly, () => setState(() => budgetOnly = !budgetOnly)),
+            ],
+          ),
+        ),
+        Expanded(
+          child: items.isEmpty
+              ? const Center(child: Text('Tiada resepi sepadan.'))
+              : ListView.separated(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: items.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (_, i) => _RecipeRow(recipe: items[i]),
+                ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _chip(String label, bool selected, VoidCallback onTap) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        child: ChoiceChip(label: Text(label, style: const TextStyle(fontSize: 12)),
+            selected: selected, onSelected: (_) => onTap()),
+      );
+}
+
+class _RecipeRow extends StatelessWidget {
+  const _RecipeRow({required this.recipe});
+  final Recipe recipe;
+  @override
+  Widget build(BuildContext context) => Card(
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: ListTile(
+          onTap: () => Navigator.push(context,
+              MaterialPageRoute(builder: (_) => KetoRecipeDetailPage(recipe: recipe))),
+          title: Text(recipe.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+          subtitle: Text('${recipe.calories.round()} kcal · P${recipe.proteinG.round()}g '
+              'F${recipe.fatG.round()}g · Karbo bersih ${recipe.netCarbsG.round()}g · '
+              '${recipe.totalMinutes} min',
+              style: const TextStyle(fontSize: 11.5)),
+          trailing: recipe.breaksFast
+              ? null
+              : const Tooltip(message: 'Tidak memecahkan puasa',
+                  child: Icon(Icons.water_drop_outlined, color: Colors.teal)),
+        ),
+      );
+}
+
+class KetoRecipeDetailPage extends StatelessWidget {
+  const KetoRecipeDetailPage({super.key, required this.recipe, this.onLog});
+  final Recipe recipe;
+  /// Sambungkan ke diary kalori anda: onLog(recipe, servings)
+  final void Function(Recipe recipe, double servings)? onLog;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(recipe.name, overflow: TextOverflow.ellipsis)),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text(recipe.description, style: const TextStyle(height: 1.4)),
+          const SizedBox(height: 14),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            _macro('Kalori', '${recipe.calories.round()}'),
+            _macro('Protein', '${recipe.proteinG.round()} g'),
+            _macro('Lemak', '${recipe.fatG.round()} g'),
+            _macro('Karbo bersih', '${recipe.netCarbsG.round()} g'),
+            _macro('Serat', '${recipe.fiberG.round()} g'),
+            _macro('Masa', '${recipe.totalMinutes} min'),
+          ]),
+          if (!recipe.breaksFast) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(color: Colors.teal.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(10)),
+              child: const Text('✅ Boleh diambil semasa tingkap puasa (0 kalori).',
+                  style: TextStyle(fontSize: 12)),
+            ),
+          ],
+          const SizedBox(height: 18),
+          Text('Bahan (${recipe.servings} hidangan)',
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          for (final i in recipe.ingredients)
+            Padding(padding: const EdgeInsets.only(bottom: 4),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const Text('• '), Expanded(child: Text(i, style: const TextStyle(fontSize: 13))),
+                ])),
+          const SizedBox(height: 16),
+          const Text('Cara masak', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          for (var i = 0; i < recipe.steps.length; i++)
+            Padding(padding: const EdgeInsets.only(bottom: 8),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                CircleAvatar(radius: 10, child: Text('${i + 1}', style: const TextStyle(fontSize: 11))),
+                const SizedBox(width: 8),
+                Expanded(child: Text(recipe.steps[i], style: const TextStyle(fontSize: 13, height: 1.4))),
+              ])),
+          const SizedBox(height: 20),
+          FilledButton.icon(
+            icon: const Icon(Icons.add_circle_outline),
+            label: const Text('Log ke diary kalori'),
+            onPressed: () {
+              if (onLog != null) {
+                onLog!(recipe, 1);
+              } else {
+                // TODO(integrasi): panggil controller diary anda, contoh:
+                // context.read<CalorieDiaryController>().addRecipe(recipe, servings: 1);
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  content: Text('Sambungkan onLog() ke modul diary kalori anda.')));
+              }
+            },
+          ),
+          const SizedBox(height: 12),
+          const Text('Nilai makro adalah anggaran. Kira semula mengikut jenama & berat bahan sebenar.',
+              style: TextStyle(fontSize: 11, color: Colors.grey)),
+        ],
+      ),
+    );
+  }
+
+  Widget _macro(String l, String v) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(color: Colors.grey.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(10)),
+        child: Column(children: [
+          Text(v, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+          Text(l, style: const TextStyle(fontSize: 10.5, color: Colors.grey)),
+        ]),
+      );
+}
+```
+
+---
+
+## 9. Wiring `main.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'features/fasting/data/fasting_repository.dart';
+import 'features/fasting/fasting_controller.dart';
+import 'features/fasting/services/notification_service.dart';
+import 'features/fasting/ui/fasting_dashboard_page.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  final prefs = await SharedPreferences.getInstance();
+  final repo = FastingRepository(prefs);
+
+  final controller = FastingController(
+    repo: repo, notifications: NotificationService.instance);
+
+  await NotificationService.instance.init(
+    onTap: (response) => controller.handleAction(
+      response.actionId, payload: response.payload),
+  );
+
+  await controller.load();
+  await NotificationService.instance.requestPermissions();
+  await controller.rescheduleNotifications();
+
+  // Sambungkan navigasi ke app sedia ada
+  controller.onNavigate = (route) => debugPrint('navigate → $route');
+
+  runApp(ChangeNotifierProvider.value(value: controller, child: const MyApp()));
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'Kira Kalori + IF',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF5C6BC0)),
+        ),
+        home: const FastingDashboardPage(), // atau tab dalam bottom nav sedia ada
+      );
+}
+```
+
+**Tambah tab ke navigasi sedia ada:**
+
+```dart
+BottomNavigationBar(items: const [
+  BottomNavigationBarItem(icon: Icon(Icons.home_outlined), label: 'Hari Ini'),
+  BottomNavigationBarItem(icon: Icon(Icons.timer_outlined), label: 'Puasa'),   // ← baharu
+  BottomNavigationBarItem(icon: Icon(Icons.restaurant_menu), label: 'Resepi'),
+  BottomNavigationBarItem(icon: Icon(Icons.person_outline), label: 'Profil'),
+]);
+// pages: [HomePage(), FastingDashboardPage(), RecipesPage(), ProfilePage()]
+```
+
+---
+
+## 10. Ujian unit (wajib — logik masa senang tersilap)
+
+### `test/fasting_engine_test.dart`
+
+```dart
+import 'package:flutter_test/flutter_test.dart';
+import 'package:app/features/fasting/logic/fasting_engine.dart';
+import 'package:app/features/fasting/models/fasting_phase.dart';
+import 'package:app/features/fasting/models/fasting_protocol.dart';
+import 'package:app/features/fasting/models/fasting_session.dart';
+import 'package:app/features/fasting/models/fasting_stats.dart';
+
+void main() {
+  final p = FastingProtocol.popular16; // 16:8
+
+  FastingSession session(DateTime start, {int? minutes, DateTime? ended}) =>
+      FastingSession.start(
+        id: 'x', protocolId: p.id, protocolName: p.name,
+        startAt: start, targetMinutes: minutes ?? p.fastMinutes, eatMinutes: p.eatMinutes,
+      ).copyWith(endedAt: ended);
+
+  test('sedang berpuasa: baki & progres betul', () {
+    final start = DateTime.utc(2026, 12, 4, 12); // 20:00 MY
+    final s = session(start);
+    final snap = FastingEngine.evaluate(
+      protocol: p, active: s, lastCompleted: null,
+      now: start.add(const Duration(hours: 4)));
+    expect(snap.status, FastingStatus.fasting);
+    expect(snap.remaining, const Duration(hours: 12));
+    expect(snap.progress, closeTo(0.25, 0.001));
+    expect(snap.phase.title, FastingPhase.all.first.title);
+  });
+
+  test('selepas tamat → tingkap makan 8 jam', () {
+    final start = DateTime.utc(2026, 12, 4, 12);
+    final end = start.add(const Duration(hours: 16));
+    final done = session(start, ended: end);
+    final snap = FastingEngine.evaluate(
+      protocol: p, active: null, lastCompleted: done,
+      now: end.add(const Duration(hours: 2)));
+    expect(snap.status, FastingStatus.eating);
+    expect(snap.eatingRemaining, const Duration(hours: 6));
+  });
+
+  test('tingkap makan habis → idle', () {
+    final start = DateTime.utc(2026, 12, 4, 12);
+    final end = start.add(const Duration(hours: 16));
+    final snap = FastingEngine.evaluate(
+      protocol: p, active: null, lastCompleted: session(start, ended: end),
+      now: end.add(const Duration(hours: 9)));
+    expect(snap.status, FastingStatus.idle);
+  });
+
+  test('puasa merentas tengah malam & auto-close', () {
+    final start = DateTime.utc(2026, 12, 4, 16);
+    final s = session(start, minutes: 18 * 60);
+    expect(FastingEngine.shouldAutoClose(s, start.add(const Duration(hours: 17))), false);
+    expect(FastingEngine.shouldAutoClose(s, start.add(const Duration(hours: 18))), true);
+  });
+
+  test('streak dikira berterusan, tiada puasa hari ini masih hidup', () {
+    final now = DateTime(2026, 12, 4, 9);
+    final h = List.generate(3, (i) {
+      final start = DateTime(2026, 12, 1 + i, 20).toUtc();
+      return session(start, ended: start.add(const Duration(hours: 16)));
+    });
+    final st = FastingStats.from(h, now: now);
+    expect(st.currentStreak, 3);
+    expect(st.completedSessions, 3);
+    expect(st.completionRate, 1.0);
+  });
+
+  test('guard keselamatan protokol lanjutan', () {
+    expect(FastingEngine.validateTarget(
+      targetMinutes: 20 * 60, allowAdvanced: false, completedSessions: 30), isNotNull);
+    expect(FastingEngine.validateTarget(
+      targetMinutes: 18 * 60, allowAdvanced: true, completedSessions: 2), isNotNull);
+    expect(FastingEngine.validateTarget(
+      targetMinutes: 16 * 60, allowAdvanced: false, completedSessions: 10), isNull);
+    expect(FastingEngine.validateTarget(
+      targetMinutes: 40 * 60, allowAdvanced: true, completedSessions: 99), isNotNull);
+  });
+}
+```
+
+---
+
+## 11. Checklist integrasi dengan app sedia ada
+
+| # | Tugas | Fail/Nota |
+|---|---|---|
+| 1 | Tambah tab “Puasa” | `main.dart` / bottom nav |
+| 2 | Merge pack keto **idempoten** | `KetoRecipePack.mergeInto(existingRecipes)` atau seed `asJson()` ke API |
+| 3 | Jika model `Recipe` anda berbeza | Kekalkan model anda, map medan `fiberG/netCarbsG/tags/breaksFast/slot` |
+| 4 | Suap baki kalori ke strip resepi | `KetoRecipeStrip(remainingCalories: diary.remaining, remainingNetCarbs: ketoLimit - diary.carbs + diary.fiber)` |
+| 5 | Log resepi ke diary | `KetoRecipeDetailPage(onLog: (r, s) => diaryCubit.addRecipe(r, servings: s))` |
+| 6 | Guna sasaran makro keto | `computeKetoTargets(calorieTarget: user.target, weightKg: user.weight, netCarbLimitG: settings.netCarbLimitG)` |
+| 7 | 5:2 (opsyen) | `Weekly52().calorieTargetFor(date, normalTarget: user.target)` → override target harian |
+| 8 | Notifikasi “log makanan” | set `controller.onNavigate = (r) => router.push(r)` |
+| 9 | Analitik | log `fast_started`, `fast_completed`, `fast_ended_early`, `keto_recipe_logged`, `notif_tapped` |
+| 10 | QA peranti | Uji Android 13/14/15 (exact alarm), iOS 17/18, reboot, tukar zon masa, Doze mode, Xiaomi/Huawei autostart |
+
+**KPI kejayaan ciri:** D7 retention pengguna IF, % sesi siap (sasaran ≥75%), streak median, % hari net carb ≤ had, dan % notifikasi → sesi bermula.
+
+---
+
+## 12. Nota keselamatan & pematuhan (jangan langkau)
+
+* **Saringan wajib** sebelum protokol ≥20 jam; kunci jika ada faktor risiko (hamil/menyusu, <18 th, insulin/sulfonylurea, sejarah gangguan pemakanan, BMI <18.5, penyakit renal/hepatik).
+* Fasa “autofagi/ketosis” dilabel **anggaran pendidikan** — bukti manusia terhad; jangan buat dakwaan rawatan penyakit.
+* Elektrolit potassium: sertakan amaran untuk pengguna ubat darah tinggi/buah pinggang (sudah ada dalam resipi).
+* Butang **“Saya rasa tidak sihat → hentikan puasa”** disyorkan ditambah pada kad puasa aktif (panggil `endFast(note: 'symptoms')`).
+* Simpan data kesihatan secara setempat/enkripsi; jika sync ke server, ikut PDPA Malaysia (kebenaran eksplisit + boleh padam).
+
+---
+
+Beritahu saya **stack sebenar anda** (Flutter / React Native / Kotlin / Swift / Laravel+web) dan **bentuk model `Recipe` + controller kalori** yang sedia ada — saya akan tukar kod ini supaya *drop-in* tanpa refactor, termasuk endpoint API dan migrasi DB jika perlu.
